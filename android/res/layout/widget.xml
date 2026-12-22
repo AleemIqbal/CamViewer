@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@android:id/background" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:background="@drawable/w_back" android:clipToOutline="true" android:theme="@android:style/Theme.DeviceDefault">
+  <FrameLayout android:id="@+id/view" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:contentDescription="Open live view">
+    <ImageView android:id="@+id/picture" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="centerCrop" android:background="#060807" android:importantForAccessibility="no"/>
+    <TextView android:id="@+id/message" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:paddingLeft="16dp" android:paddingRight="16dp" android:paddingTop="40dp" android:text="Your camera picture appears here" android:textColor="#e8edea" android:textSize="14sp"/>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="64dp" android:layout_gravity="top" android:background="@drawable/w_shade" android:gravity="top" android:orientation="horizontal" android:paddingLeft="14dp" android:paddingTop="10dp">
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+        <TextView android:id="@+id/name" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="CamViewer" android:textColor="#ffffff" android:textSize="15sp" android:textStyle="bold" android:maxLines="1" android:ellipsize="end"/>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+          <ImageView android:id="@+id/dot" android:layout_width="7dp" android:layout_height="7dp" android:layout_marginRight="6dp" android:src="@drawable/w_dot" android:importantForAccessibility="no"/>
+          <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Latest picture" android:textColor="#e8edea" android:textSize="12sp" android:maxLines="1" android:ellipsize="end"/>
+        </LinearLayout>
+      </LinearLayout>
+      <FrameLayout android:layout_width="48dp" android:layout_height="48dp" android:layout_marginTop="-8dp">
+        <ImageView android:id="@+id/refresh" android:layout_width="match_parent" android:layout_height="match_parent" android:padding="13dp" android:src="@drawable/w_refresh" android:background="@drawable/w_press" android:contentDescription="Get a new picture"/>
+        <ProgressBar android:id="@+id/busy" android:layout_width="20dp" android:layout_height="20dp" android:layout_gravity="center" android:indeterminateTint="#ffffff" android:visibility="gone"/>
+      </FrameLayout>
+    </LinearLayout>
+  </FrameLayout>
+  <LinearLayout android:layout_width="match_parent" android:layout_height="58dp" android:orientation="horizontal" android:paddingLeft="6dp" android:paddingRight="6dp" android:paddingTop="3dp" android:paddingBottom="3dp" android:baselineAligned="false">
+    <LinearLayout android:id="@+id/live" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:orientation="vertical" android:gravity="center" android:background="@drawable/w_press" android:contentDescription="Live">
+      <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/w_live" android:importantForAccessibility="no"/>
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Live" android:textColor="#e8edea" android:textSize="11sp" android:maxLines="1"/>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/small" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:orientation="vertical" android:gravity="center" android:background="@drawable/w_press" android:contentDescription="Small window">
+      <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/w_pip" android:importantForAccessibility="no"/>
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Small window" android:textColor="#e8edea" android:textSize="11sp" android:maxLines="1"/>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/playback" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:orientation="vertical" android:gravity="center" android:background="@drawable/w_press" android:contentDescription="Playback">
+      <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/w_play" android:importantForAccessibility="no"/>
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Playback" android:textColor="#e8edea" android:textSize="11sp" android:maxLines="1"/>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/events" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:orientation="vertical" android:gravity="center" android:background="@drawable/w_press" android:contentDescription="Events">
+      <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/w_events" android:importantForAccessibility="no"/>
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Events" android:textColor="#e8edea" android:textSize="11sp" android:maxLines="1"/>
+    </LinearLayout>
+  </LinearLayout>
+</LinearLayout>

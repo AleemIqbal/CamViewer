@@ -1,0 +1,12 @@
+target/
+android/signing.*
+config.json
+link.json
+v380.json
+recordings/
+cloud-videos/
+positions/
+*.mp4
+*.mov
+*.avi
+*.mkv

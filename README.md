@@ -1,0 +1,32 @@
+# CamViewer (Rust)
+
+CamViewer is a Windows and Android camera viewer for V380 and ONVIF cameras. It supports local viewing, PC pairing, cloud playback and a camera grid.
+
+One engine (`src/`) and interface (`ui/`) for both apps. It talks only to the camera on your own network, unless you set up one of the two routes in PC Pair and V380 Servers.
+
+The Server button next to the camera name picks the route: Local Network (the default: this network first, then the routes you allowed), PC Pair (only through the home PC) or V380 Servers (only through V380, with the camera list of the V380 account). It is saved as `server` in `config.json`.
+
+The home PC route (`src/link.rs`) lets a paired phone or laptop reach the saved cameras through the Windows app at home. Devices pair once with a code, find each other by public key through the servers of the open-source iroh project (n0.computer), and encrypt everything end to end. If no direct path works, an iroh relay passes the encrypted data on. No V380 server is involved. The pairing is kept in `link.json`, which holds this device's private key: do not share it.
+
+The V380 route (`src/cloud.rs`) is off until you sign in to V380 in the app. With Local Network picked it is used only when the camera answers neither on this network nor through the home PC, and CamViewer leaves it again once either one works. V380's servers then see when you connect and to which camera. The password goes to V380 over HTTPS. If you tick Remember, the email and password are kept in `v380.json`, encrypted (`src/vault.rs`) for your Windows account (DPAPI) or with a key in the phone's key store, and CamViewer signs in again by itself, at most once in five minutes, when V380 ends the session. V380 offers no HTTPS for the key exchange and call steps, so the access token can be read on the network in use. Video, sound and commands are encrypted with a key agreed with the camera, but the camera's public key comes from V380's list, so V380 has to be trusted for that. The token and camera list are kept in `v380.json`: do not share it. Works for cameras V380 lists with `pver` 0. Pan and tilt, settings, Speak and Alarm use V380's own commands on this route; the Home button and other ONVIF controls do not work on it, and the picture is the small one because the relays are slow. CamViewer renews the camera's public key when the camera has changed it. The phone widget does not use this route.
+
+Cloud videos (`src/replay.rs`, Playback, V380 cloud) lists and plays what the cameras saved on V380's cloud. V380 serves these over plain HTTP, so the access token and the videos can be read on the way. The last 40 watched are kept in `cloud-videos/`; Save to this device copies one into `recordings/`.
+
+Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Only the camera in view records motion clips.
+
+The Windows app stays next to the clock after its window closes, and starts with Windows (`--background`, `src/startup.rs`). Both can be turned off in Settings, App, and are kept as `keep_running` and `start_with_windows` in `config.json`. The Android app lock (`MainActivity.java`) lets the phone check the fingerprint, face or screen lock; CamViewer stores no PIN.
+
+For checks, debug builds act as if the camera is on another network with `CAMVIEWER_AWAY=1`, or `CAMVIEWER_AWAY=relay` to allow only a relay. `CAMVIEWER_V380=<port>` sends the V380 route to pretend servers on this device; the `serve_real` test in `src/cloud.rs` runs them in front of a real camera. The `real_route` test runs the route against V380's real servers with the saved sign-in.
+
+Build from this folder in Git Bash:
+
+- Tests: `source tools/env.sh && cargo test --lib && node test_audio.cjs`
+- Windows: `source tools/env.sh && cargo build --release` gives `target/release/CamViewer.exe`
+- Android: `bash build-android.sh` gives `target/apk/CamViewer.apk`
+
+Needs Rust (GNU toolchain), the Android tools in `~/android-sdk`, and a JDK.
+
+Keep `android/signing.keystore` and `android/signing.pass` private and backed up: phones accept an update only when it is signed with the same key.
+## License
+
+CamViewer is licensed under the MIT License; see LICENSE. Third-party dependencies and the bundled Microsoft WebView2Loader.dll are subject to their own licenses.
