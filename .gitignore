@@ -1,11 +1,34 @@
 target/
+
+# Local credentials and signing material
 android/signing.*
+*.keystore
+*.jks
+*.pass
+*.p12
+*.pfx
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# Camera settings, saved logins and pairing data
 config.json
+config.damaged.json
+config.json.*
 link.json
+link.json.*
 v380.json
+v380.json.*
+
+# Camera media and local diagnostics
 recordings/
 cloud-videos/
 positions/
+snap_*.jpg
+*.part
+*.log
 *.mp4
 *.mov
 *.avi
