@@ -16,3 +16,9 @@ jobs:
         env:
           CAMVIEWER_CLANG: C:\Program Files\LLVM\bin\clang.exe
         run: cargo build --locked --release --bin CamViewer --target x86_64-pc-windows-msvc
+      - name: Upload unsigned Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamViewer-Windows-unsigned
+          path: target/x86_64-pc-windows-msvc/release/CamViewer.exe
+          if-no-files-found: error
