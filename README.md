@@ -8,6 +8,16 @@
 
 Local viewing · PC pairing · V380 cloud playback · Camera grid
 
+## Screenshots
+
+**Live view**
+
+![CamViewer live view on Windows](assets/camviewer-live.png)
+
+**Playback**
+
+![CamViewer playback on Windows](assets/camviewer-playback.png)
+
 ## How it works
 
 
