@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/icon192.png" width="120" alt="CamViewer app icon"></p>
 
-<h1 align="center">CamViewer</h1>
+<h1 align="center">CamViewer - V380 Alternative</h1>
 <p align="center">V380 &amp; ONVIF camera viewer for Windows and Android</p>
 <p align="center"><img src="https://img.shields.io/badge/Windows-Android-E7AD55" alt="Windows and Android"> <img src="https://img.shields.io/badge/V380-ONVIF-292929" alt="V380 and ONVIF"></p>
 
