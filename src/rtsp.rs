@@ -1,4 +1,5 @@
 //! RTSP over one TCP connection: H.264 video and the camera microphone.
+use crate::mp4::Params;
 use crate::util::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -15,7 +16,7 @@ pub enum Code { MuLaw, ALaw, Pcm { big: bool }, Adpcm }
 struct Track { video: bool, pt: u8, codec: String, rate: u32, channels: u8, fmtp: String, control: String }
 
 pub trait Sink {
-    fn params(&mut self, sps: &[u8], pps: &[u8]);
+    fn params(&mut self, p: Params);
     /// One picture: its NAL units, 90 kHz time, and whether it stands alone.
     fn picture(&mut self, nals: &[Vec<u8>], time: u32, key: bool);
     fn audio(&mut self, format: &Audio, data: &[u8]);
@@ -184,7 +185,7 @@ impl Depacketizer {
     fn flush(&mut self, sink: &mut dyn Sink) {
         if self.nals.is_empty() { return }
         let nals = std::mem::take(&mut self.nals);
-        if !self.sps.is_empty() && !self.pps.is_empty() { sink.params(&self.sps, &self.pps) }
+        if !self.sps.is_empty() && !self.pps.is_empty() { if let Some(p) = Params::h264(&self.sps, &self.pps) { sink.params(p) } }
         sink.picture(&nals, self.time, nals.iter().any(|n| n[0] & 31 == 5));
     }
 }
@@ -282,7 +283,7 @@ mod tests {
     #[derive(Default)]
     struct Got(Vec<(Vec<Vec<u8>>, u32, bool)>);
     impl Sink for Got {
-        fn params(&mut self, _: &[u8], _: &[u8]) {}
+        fn params(&mut self, _: Params) {}
         fn picture(&mut self, n: &[Vec<u8>], t: u32, k: bool) { self.0.push((n.to_vec(), t, k)) }
         fn audio(&mut self, _: &Audio, _: &[u8]) {}
         fn ready(&mut self, _: Option<&Audio>, _: &str) {}

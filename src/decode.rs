@@ -1,4 +1,4 @@
-//! The system's own H.264 decoder, used only to look for movement. Gives small grey pictures.
+//! The system's own H.264 or H.265 decoder, used only to look for movement. Gives small grey pictures.
 use std::path::Path;
 
 #[cfg(windows)]
@@ -16,17 +16,27 @@ mod system {
 
     pub struct Decoder { mft: IMFTransform, width: usize, height: usize, stride: usize }
     impl Decoder {
-        pub fn new(width: u32, height: u32) -> Result<Decoder, String> {
-            unsafe { Self::open(width, height) }.map_err(|e| format!("Windows' video decoder is unavailable ({})", e.message()))
+        pub fn new(width: u32, height: u32, hevc: bool) -> Result<Decoder, String> {
+            unsafe { Self::open(width, height, hevc) }.map_err(|e| if hevc { "this camera's H.265 video needs \"HEVC Video Extensions\" from the Microsoft Store".into() }
+                else { format!("Windows' video decoder is unavailable ({})", e.message()) })
         }
-        unsafe fn open(width: u32, height: u32) -> windows::core::Result<Decoder> {
+        /// H.265 comes from the Microsoft Store and has to be looked up.
+        unsafe fn hevc() -> windows::core::Result<IMFTransform> {
+            let kind = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+            let (mut found, mut count) = (std::ptr::null_mut(), 0);
+            MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, Some(&kind), None, &mut found, &mut count)?;
+            let mut all: Vec<Option<IMFActivate>> = (0..count as usize).map(|i| std::ptr::read(found.add(i))).collect();
+            CoTaskMemFree(Some(found as *const _));
+            all.iter_mut().filter_map(Option::take).find_map(|a| a.ActivateObject().ok()).ok_or_else(|| MF_E_TOPO_CODEC_NOT_FOUND.into())
+        }
+        unsafe fn open(width: u32, height: u32, hevc: bool) -> windows::core::Result<Decoder> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-            let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let mft: IMFTransform = if hevc { Self::hevc()? } else { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)? };
             if let Ok(a) = mft.GetAttributes() { let _ = a.SetUINT32(&MF_LOW_LATENCY, 1); }
             let kind = MFCreateMediaType()?;
             kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
             kind.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
             mft.SetInputType(0, &kind, 0)?;
             let mut d = Decoder { mft, width: width as usize, height: height as usize, stride: 0 };
@@ -123,13 +133,14 @@ mod system {
     }
     pub struct Decoder { codec: *mut c_void, width: usize, height: usize, stride: usize }
     impl Decoder {
-        pub fn new(width: u32, height: u32) -> Result<Decoder, String> {
+        pub fn new(width: u32, height: u32, hevc: bool) -> Result<Decoder, String> {
+            let kind = if hevc { c"video/hevc" } else { c"video/avc" };
             unsafe {
-                let codec = AMediaCodec_createDecoderByType(c"video/avc".as_ptr());
+                let codec = AMediaCodec_createDecoderByType(kind.as_ptr());
                 if codec.is_null() { return Err("this phone's video decoder is unavailable".into()) }
                 let d = Decoder { codec, width: width as usize, height: height as usize, stride: width as usize };
                 let f = AMediaFormat_new();
-                AMediaFormat_setString(f, c"mime".as_ptr(), c"video/avc".as_ptr());
+                AMediaFormat_setString(f, c"mime".as_ptr(), kind.as_ptr());
                 for (k, v) in [(c"width", width as i32), (c"height", height as i32), (c"color-format", 0x7F42_0888)] { AMediaFormat_setInt32(f, k.as_ptr(), v) }
                 let ok = AMediaCodec_configure(codec, f, std::ptr::null_mut(), std::ptr::null_mut(), 0) == 0 && AMediaCodec_start(codec) == 0;
                 AMediaFormat_delete(f);
@@ -178,3 +189,16 @@ mod system {
     impl Drop for Decoder { fn drop(&mut self) { unsafe { AMediaCodec_stop(self.codec); AMediaCodec_delete(self.codec); } } }
 }
 pub use system::{free_space, Decoder};
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn h265() {
+        let clip = crate::mp4::tests::h265_clip();
+        // Machines without the extension only get the message.
+        let mut d = match super::Decoder::new(320, 180, true) { Ok(d) => d, Err(e) => { println!("skipped: {e}"); return assert!(e.contains("HEVC Video Extensions")) } };
+        let views: Vec<_> = clip.iter().enumerate().filter_map(|(i, p)| d.decode(p, i as u64 * 6000, true).unwrap()).collect();
+        println!("{} pictures of {} blocks", views.len(), views[0].len());
+        assert!(views.len() > 5 && views.iter().all(|v| v.len() % 40 == 0 && (22..=24).contains(&(v.len() / 40)) && v.iter().max() > v.iter().min()));
+    }
+}

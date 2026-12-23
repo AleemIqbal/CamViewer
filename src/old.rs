@@ -90,13 +90,19 @@ fn number(v: &Value) -> Option<i64> { v.as_i64().or_else(|| v.as_str()?.trim().p
 
 // ------------------------------------------------------------- login ---
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Ticket { handle: u32, session: u32, version: u32 }
+struct Ticket { handle: u32, session: u32, version: u32, model: u32 }
+/// The kind of camera that V380 asks for longer packets.
+const LONG: u32 = 22;
 /// A camera that has let this viewer in. The video itself takes another connection.
-pub struct Line { host: String, port: u16, who: Account, ticket: Ticket, away: bool }
+pub struct Line { host: String, port: u16, who: Account, ticket: Ticket, away: bool,
+    /// Where the camera answers on this network, if it may be looked for there once the relay gives no video.
+    home: Option<u16> }
 
 enum Refusal { Elsewhere(Fail), Final(Fail) }
 use Refusal::*;
-const WRONG: &str = "The camera did not accept the password V380 has for it. Open the camera once in the V380 app and enter its password there, then try again.";
+const WRONG: &str = "The camera did not accept the password V380 has for it. Open Connection settings and enter the camera's V380 number, username and password there.";
+/// What V380 calls this camera besides its number. Its relays get both.
+fn domain(device: u32) -> String { format!("{device}.nvdvr.net") }
 const WRONG_HERE: &str = "The camera did not accept that username and password. Check them in Settings, Connection.";
 
 /// `value` says how it went, in its last two digits. The rest counts something else.
@@ -109,15 +115,15 @@ fn verdict(value: i32, away: bool) -> Result<(), Fail> {
 }
 
 /// The relays that look after this camera, best first.
-fn relays(s: &Servers, device: u32, allowed: &dyn Fn(&str) -> bool) -> Res<Vec<String>> {
+pub fn relays(s: &Servers, device: u32, allowed: &dyn Fn(&str) -> bool) -> Res<Vec<String>> {
     let key = random_key();
     let (name, ident) = (twice(b"", &key), twice(&[&device.to_le_bytes()[..], &key].concat(), &key));
     let mut ask = Form::new(144).short(0, 100).short(2, name.len() as u16).bytes(4, &name);
     let at = 4 + name.len();
     ask = ask.short(at, ident.len() as u16).bytes(at + 2, &ident).bytes(at + 2 + ident.len(), &key);
     let mut last = Fail::new(Kind::Unavailable, "V380's servers cannot be reached. Check this device's internet connection.");
-    // The first server now and then hangs up without a word, so it gets a second chance.
-    for host in s.dispatch.iter().chain(s.dispatch.first()) {
+    // These servers often hang up without a word, so each gets a second chance.
+    for host in s.dispatch.iter().chain(&s.dispatch) {
         let talk = || -> std::io::Result<Vec<u8>> {
             let mut sock = connect(host, s.dispatch_port, 6)?;
             sock.write_all(&ask.0)?;
@@ -140,12 +146,22 @@ fn relays(s: &Servers, device: u32, allowed: &dyn Fn(&str) -> bool) -> Res<Vec<S
     }
     Err(last)
 }
+/// Why a relay did not connect. `value` says it; the code is mostly 1002, whatever the reason.
+/// The numbers stay in the message, so that a screenshot is enough to tell the cases apart.
+fn turned_down(code: i64, value: i32) -> Refusal {
+    match value {
+        0 | 1 => Final(Fail::new(Kind::Login, WRONG)),
+        2 => Final(other("The camera could not check the password. Try again in a minute.")),
+        -1 | -2 | -9 => Elsewhere(other(format!("V380 says the camera is offline. Check its power and Wi-Fi. (V380 code {code}, {value})"))),
+        _ => Elsewhere(other(format!("V380's relay refused the connection (code {code}, {value})."))),
+    }
+}
 fn relay_json(host: &str, port: u16, who: &Account) -> Result<Ticket, Refusal> {
     let key = random_key();
     let mut sealed = twice(who.password.as_bytes(), &key);
     sealed.truncate(112);
     let id = u32::from_le_bytes(random()) % 900_000 + 100;
-    let body = json!({"id": id, "method": "login", "params": {"version": 31, "phoneType": PHONE, "deviceId": who.device, "domain": "", "port": PORT,
+    let body = json!({"id": id, "method": "login", "params": {"version": 31, "phoneType": PHONE, "deviceId": who.device, "domain": domain(who.device), "port": PORT,
         "accountId": 11, "username": who.user, "password": b64(&sealed), "randomKey": String::from_utf8_lossy(&key), "connectType": 0,
         "securityLevel": 1, "agora": 0, "ectx": 0, "p2pIdx": 0}}).to_string();
     let talk = || -> std::io::Result<Vec<u8>> {
@@ -164,19 +180,11 @@ fn relay_json(host: &str, port: u16, who: &Account) -> Result<Ticket, Refusal> {
     let end = data.iter().rposition(|b| *b == b'}').map_or(0, |i| i + 1);        // some end with a zero
     let reply: Value = serde_json::from_slice(&data[..end]).map_err(|_| Elsewhere(crate::cloud::unclear()))?;
     let (code, value) = (number(&reply["result"]["code"]).unwrap_or(-1), number(&reply["result"]["errorId"]).unwrap_or(-9) as i32);
-    if code != FINE as i64 {
-        return Err(match value {
-            _ if code == 1002 => Elsewhere(other("V380 says the camera is offline. Check its power and Wi-Fi.")),
-            -1 => Elsewhere(other("V380 says the camera is offline. Check its power and Wi-Fi.")),
-            0 | 1 => Final(Fail::new(Kind::Login, WRONG)),
-            2 => Final(other("The camera could not check the password. Try again in a minute.")),
-            _ => Elsewhere(other(format!("V380's relay refused the connection (code {code}, {value})."))),
-        });
-    }
+    if code != FINE as i64 { return Err(turned_down(code, value)) }
     verdict(value, true).map_err(Final)?;
     let of = |k: &str| number(&reply["v380"][k]).map(|v| v as u32);
     match (of("handle"), of("session"), of("version")) {
-        (Some(handle), Some(session), version) => Ok(Ticket { handle, session, version: version.unwrap_or(0) }),
+        (Some(handle), Some(session), version) => Ok(Ticket { handle, session, version: version.unwrap_or(0), model: of("type").unwrap_or(0) }),
         _ => Err(Elsewhere(crate::cloud::unclear())),
     }
 }
@@ -185,13 +193,12 @@ fn relay_plain(host: &str, port: u16, who: &Account) -> Result<Ticket, Refusal> 
     let key = random_key();
     let mut sealed = twice(who.password.as_bytes(), &key);
     sealed.truncate(112);
-    let ask = Form::new(256).int(0, LOGIN_PLAIN).int(4, PHONE).bytes(8, &[3]).int(9, 11).int(13, who.device).int(67, PORT as u32)
+    let ask = Form::new(256).int(0, LOGIN_PLAIN).int(4, PHONE).bytes(8, &[3]).int(9, 11).int(13, who.device).text(17, 50, &domain(who.device)).int(67, PORT as u32)
         .text(71, 32, &who.user).bytes(103, &key).bytes(119, &sealed);
     let back = question(host, port, &ask.0).map_err(|_| Elsewhere(other("V380's relay did not answer.")))?;
     let result = int(&back, 4) as i32;
     if int(&back, 0) != LOGIN_PLAIN + 1 { return Err(Elsewhere(crate::cloud::unclear())) }
-    if result == 1002 { return Err(Elsewhere(other("V380 says the camera is offline. Check its power and Wi-Fi."))) }
-    if result != FINE { return Err(Elsewhere(other(format!("V380's relay refused the connection (code {result}).")))) }
+    if result != FINE { return Err(turned_down(result as i64, int(&back, 8) as i32)) }
     verdict(int(&back, 8) as i32, true).map_err(Final)?;
     Ok(ticket(&back))
 }
@@ -202,24 +209,41 @@ fn question(host: &str, port: u16, ask: &[u8]) -> std::io::Result<Vec<u8>> {
     sock.read_exact(&mut back)?;
     Ok(back)
 }
-fn ticket(back: &[u8]) -> Ticket { Ticket { version: back[12] as u32, handle: int(back, 13), session: int(back, 17) } }
+fn ticket(back: &[u8]) -> Ticket { Ticket { version: back[12] as u32, handle: int(back, 13), session: int(back, 17), model: back[123] as u32 } }
 
-/// Reach the camera through V380's relays. `allowed` says which addresses may be called.
-pub fn away(s: &Servers, who: &Account, allowed: &dyn Fn(&str) -> bool) -> Res<Line> {
-    let mut last = other("V380 named no server for this camera.");
-    for host in relays(s, who.device, allowed)?.into_iter().take(4) {
-        for (port, plain) in [(s.json_port, false), (s.plain_port, true)] {
-            match if plain { relay_plain(&host, port, who) } else { relay_json(&host, port, who) } {
-                Ok(ticket) => return Ok(Line { host, port, who: who.clone(), ticket, away: true }),
-                Err(Final(e)) => return Err(e),
-                Err(Elsewhere(e)) => if !plain || last.text.contains("did not answer") { last = e },
+/// The account as cameras get to see it: a password of more than 28 characters is sent shortened, everywhere.
+fn as_sent(who: &Account) -> Account {
+    let mut who = who.clone();
+    if who.password.len() > 28 { who.password = b64(hex(&crate::cloud::md5(&who.password))[8..24].as_bytes()) }
+    who
+}
+/// Reach the camera through V380's relays. `allowed` says which addresses may be called,
+/// `more` names further relays for when the camera is at none of the usual ones.
+pub fn away(s: &Servers, who: &Account, allowed: &dyn Fn(&str) -> bool, more: &dyn Fn() -> Vec<String>) -> Res<Line> {
+    let who = &as_sent(who);
+    let mut last = None;
+    let mut tried: Vec<String> = vec![];
+    for again in [false, true] {
+        let hosts = if again { more() } else { relays(s, who.device, allowed).unwrap_or_else(|e| { last = Some(e); vec![] }) };
+        for host in hosts {
+            if tried.contains(&host) || tried.len() >= 12 { continue }
+            tried.push(host.clone());
+            for (port, plain) in [(s.json_port, false), (s.plain_port, true)] {
+                match if plain { relay_plain(&host, port, who) } else { relay_json(&host, port, who) } {
+                    // The JSON port only signs in. The video is on the plain one, whichever way that went.
+                    Ok(ticket) => return Ok(Line { host, port: s.plain_port, who: who.clone(), ticket, away: true, home: None }),
+                    Err(Final(e)) => return Err(e),
+                    // A relay that said why is worth more than one that said nothing.
+                    Err(Elsewhere(e)) => if last.is_none() || !e.text.contains("did not answer") { last = Some(e) },
+                }
             }
         }
     }
-    Err(last)
+    Err(last.unwrap_or_else(|| other("V380 named no server for this camera.")))
 }
 /// The camera on this network.
 pub fn at_home(host: &str, port: u16, who: &Account) -> Res<Line> {
+    let who = &as_sent(who);
     if !host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_loopback() || a.is_link_local()) {
         return Err(Fail::new(Kind::Unavailable, "Older V380 cameras need the camera's local IP address."));
     }
@@ -229,6 +253,7 @@ pub fn at_home(host: &str, port: u16, who: &Account) -> Res<Line> {
     let ask = Form::new(520).int(0, LOGIN_PLAIN).int(4, 120).bytes(8, &[31]).int(9, 10).int(13, who.device)
         .text(17, 32, &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()).text(49, 32, &who.user).bytes(81, &key).bytes(97, &sealed);
     let back = question(host, port, &ask.0).map_err(|_| Fail::new(Kind::Unavailable, format!("The camera did not answer on port {port}.")))?;
+    if int(&back, 0) as i32 == -100 { return at_home_first(host, port, who) }
     if int(&back, 0) != LOGIN_PLAIN + 1 { return Err(other("The camera gave an answer CamViewer does not understand.")) }
     match int(&back, 4) as i32 {
         FINE => {}
@@ -236,7 +261,19 @@ pub fn at_home(host: &str, port: u16, who: &Account) -> Res<Line> {
         1018 => return Err(bad("That V380 number belongs to another camera. Check it in Settings, Connection.")),
         code => return Err(other(format!("The camera refused the connection (code {code})."))),
     }
-    Ok(Line { host: host.into(), port, who: who.clone(), ticket: ticket(&back), away: false })
+    Ok(Line { host: host.into(), port, who: who.clone(), ticket: ticket(&back), away: false, home: None })
+}
+
+/// The very first cameras do not know the login above, and say so with -100. They ask for the password again with the video.
+fn at_home_first(host: &str, port: u16, who: &Account) -> Res<Line> {
+    let ask = Form::new(520).int(0, 167).int(4, 120).text(8, 50, &who.user).text(58, 50, &who.password).int(108, who.device)
+        .text(112, 32, &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    let back = question(host, port, &ask.0).map_err(|_| Fail::new(Kind::Unavailable, format!("The camera did not answer on port {port}.")))?;
+    if int(&back, 0) != 168 { return Err(other("The camera gave an answer CamViewer does not understand.")) }
+    let value = int(&back, 8) as i32;
+    if value % 100 == -2 { return Err(bad("That V380 number belongs to another camera. Check it in Settings, Connection.")) }
+    verdict(value, false)?;
+    Ok(Line { host: host.into(), port, who: who.clone(), ticket: Ticket { handle: 0, session: 0, version: 0, model: 0 }, away: false, home: None })
 }
 
 // ------------------------------------------------- cameras saved here ---
@@ -246,6 +283,8 @@ pub fn know(host: &str, who: Option<Account>) {
     let mut all = KNOWN.lock().unwrap();
     match who.filter(|_| !host.is_empty()) { Some(w) => { all.insert(host.into(), w); } None => { all.remove(host); } }
 }
+/// What is saved here for the camera with this number.
+pub fn known(device: u32) -> Option<Account> { KNOWN.lock().unwrap().values().find(|w| w.device == device).cloned() }
 pub fn beside(host: &str) -> Option<Res<Line>> {
     if !crate::link::here(host, PORT) { return None }
     Some(match KNOWN.lock().unwrap().get(host).cloned() {
@@ -254,10 +293,20 @@ pub fn beside(host: &str) -> Option<Res<Line>> {
     })
 }
 
+/// This camera on the network this device is on: where it was saved, else where V380's search call finds it.
+/// None when it is not here. V380's own app looks here before it asks a relay.
+pub fn nearby(who: &Account, port: u16) -> Option<Res<Line>> {
+    let saved = KNOWN.lock().unwrap().iter().find(|(_, w)| w.device == who.device).map(|(host, _)| host.clone());
+    let host = saved.filter(|h| crate::link::here(h, port)).or_else(|| crate::scan::find(who.device as u64).filter(|h| crate::link::here(h, port)))?;
+    Some(at_home(&host, port, who))
+}
+
 // ------------------------------------------------------------- video ---
 /// How the camera cuts its data into packets.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Cut { Fixed, Loose, Chunks }
+enum Cut { Fixed, Loose, Chunks,
+    /// As `Chunks`, but every packet has the same header, whatever its first byte says.
+    Home }
 /// What the packets carry besides video and sound.
 #[derive(Debug, PartialEq)]
 enum Piece { Frame { data: Vec<u8>, after_loss: bool }, Size { firmware: Option<u8>, fast: bool }, Nothing }
@@ -284,15 +333,16 @@ impl Joiner {
 fn damaged() -> Fail { other("The camera sent damaged video.") }
 fn piece(sock: &mut impl Read, cut: Cut, joiner: &mut Joiner) -> Res<Piece> {
     let mut head = [0; 12];
-    let first = if cut == Cut::Chunks { 12 } else { 8 };
+    let first = if matches!(cut, Cut::Chunks | Cut::Home) { 12 } else { 8 };
     sock.read_exact(&mut head[..first])?;
     // The oldest kind sends every packet at full length, whatever is in it.
     let mut rest = vec![0; if cut == Cut::Fixed { 404 } else { 0 }];
     sock.read_exact(&mut rest)?;
     match (head[0], cut) {
-        (0x7f, Cut::Chunks) => {
+        (0x7f, Cut::Chunks) | (_, Cut::Home) => {
             let (count, index, size) = (short(&head, 3), short(&head, 5), short(&head, 7));
-            if size > 500 || index > count { return Err(damaged()) }
+            if size > 8000 || index > count { return Err(damaged()) }
+            if size == 0 && head[0] != 0x7f { return Ok(Piece::Nothing) }
             rest.resize(size, 0);
             sock.read_exact(&mut rest)?;
             Ok(joiner.add(head[1], head[2], count, index, &rest))
@@ -312,6 +362,8 @@ fn piece(sock: &mut impl Read, cut: Cut, joiner: &mut Joiner) -> Res<Piece> {
             sock.read_exact(&mut rest)?;
             Ok(Piece::Size { firmware: Some(head[1]).filter(|v| *v > 0), fast: rest.get(4) == Some(&1) })
         }
+        // V380's app passes over these.
+        (0x3f | 0x4f | 0x5f, Cut::Chunks) => Ok(Piece::Nothing),
         _ => Err(damaged()),
     }
 }
@@ -351,76 +403,133 @@ const ADPCM: u16 = 22;
 const TURN: Duration = Duration::from_millis(100);
 
 impl Line {
+    /// The same, but when the relay gives no video, look for the camera on this network.
+    pub fn or_home(self, port: u16) -> Line { Line { home: self.away.then_some(port), ..self } }
+    /// What went wrong before the first picture, exact enough to tell from a screenshot.
+    fn lost(&self, step: u8, silent: bool) -> Fail {
+        let (who, t) = (if self.away { "V380's relay" } else { "The camera" }, self.ticket);
+        other(format!("{who} let CamViewer in, but {} (step {step}, port {}, version {}, type {}).",
+            if step == 1 { "then could not be reached for the video" } else if silent { "sent no video" } else { "closed the connection before the video" }, self.port, t.version, t.model))
+    }
     fn request(&self, large: bool) -> Vec<u8> {
         let (t, d, large) = (self.ticket, self.who.device, large as u32);
-        let domain = format!("{d}.nvdvr.net");
+        let domain = domain(d);
         match (self.ticket.version >= 2, self.away) {
             (true, true) => Form::new(256).int(0, 301).int(4, 1002).text(8, 50, &domain).int(58, PORT as u32).int(62, d).int(66, t.handle).int(70, t.session)
                 .int(74, large).bytes(78, &[if t.version == 32 { 21 } else { 20 }]).int(79, 0x1001).int(83, large).short(88, 0x0101).bytes(90, &[1]),
-            (true, false) => Form::new(256).int(0, 301).int(4, d).short(12, 20).int(14, t.handle).int(22, 0x1001).int(26, large).short(30, 0x0101).bytes(32, &[1]),
+            (true, false) => Form::new(256).int(0, 301).int(4, d).short(12, if t.version == 32 { 21 } else { 20 }).int(14, t.handle).int(22, 0x1001).int(26, large).short(30, 0x0101).bytes(32, &[1]),
             (false, true) => Form::new(256).int(0, 1002).int(4, 1002).text(8, 50, &domain).int(58, PORT as u32).text(62, 50, &self.who.user)
                 .text(112, 50, &self.who.password).int(162, large).bytes(166, &[13]).int(167, 0x1001).int(171, large),
             (false, false) => Form::new(256).int(0, 0x1001).bytes(8, &[13]).text(9, 32, &self.who.user).text(41, 32, &self.who.password).int(73, 0x1001).int(77, large),
         }.0
     }
-    /// Ask for the video. Gives the connection, how it is cut, the firmware, and whether the sound is the faster kind.
-    fn begin(&self, large: bool) -> Res<(TcpStream, Cut, u8, bool)> {
-        let mut sock = if self.away { connect(&self.host, self.port, 8)? } else { crate::link::connect(&self.host, self.port, 8)? };
-        sock.write_all(&self.request(large))?;
+    /// Sign in again on the same connection, when a relay says that the ticket has run out.
+    fn renew(&self, large: bool) -> Vec<u8> {
+        let (t, d, key) = (self.ticket, self.who.device, random_key());
+        let mut sealed = twice(self.who.password.as_bytes(), &key);
+        sealed.truncate(112);
+        Form::new(256).int(0, 302).int(4, 1002).text(8, 50, &domain(d)).int(58, PORT as u32).int(62, d).text(66, 32, &self.who.user).bytes(98, &key).bytes(114, &sealed)
+            .int(226, t.handle).int(230, t.session).int(234, large as u32).bytes(238, &[if t.version == 32 { 21 } else { 20 }]).int(239, 0x1001).int(243, large as u32).0
+    }
+    /// The first 32 bytes of an answer. The oldest cameras send less, and wait.
+    fn answer(&self, sock: &mut TcpStream) -> Res<Vec<u8>> {
         let mut back = vec![0; 32];
-        // The oldest cameras send less, and wait.
         let mut got = 0;
+        sock.set_read_timeout(Some(Duration::from_secs(8)))?;
         while got < 32 {
             match sock.read(&mut back[got..]) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) if got >= 16 => break,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(self.lost(2, matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))),
             }
-            sock.set_read_timeout(Some(if got >= 16 { Duration::from_millis(300) } else { Duration::from_secs(8) }))?;
+            if got >= 16 { sock.set_read_timeout(Some(Duration::from_millis(300)))? }
         }
-        if got < 16 { return Err(other("The camera sent no video.")) }
+        if got < 16 { return Err(self.lost(2, false)) }
+        Ok(back)
+    }
+    /// Ask for the video. Gives the connection, how it is cut, the firmware, whether the sound is the faster kind, and the handle in use.
+    fn begin(&self, large: bool) -> Res<(TcpStream, Cut, u8, bool, u32)> {
+        let lost = |step, e: std::io::Error| self.lost(step, matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        let mut sock = if self.away { connect(&self.host, self.port, 8) } else { crate::link::connect(&self.host, self.port, 8) }.map_err(|e| lost(1, e))?;
+        sock.write_all(&self.request(large)).map_err(|e| lost(2, e))?;
+        let mut back = self.answer(&mut sock)?;
+        let mut handle = self.ticket.handle;
+        if self.ticket.version >= 2 && self.away && int(&back, 0) == 401 && int(&back, 4) == 101 && matches!(int(&back, 8) as i32, -11 | -12) {
+            sock.write_all(&self.renew(large)).map_err(|e| lost(2, e))?;
+            back = self.answer(&mut sock)?;
+            if (int(&back, 0), int(&back, 4)) != (402, 100) { return Err(other(format!("V380's relay did not renew the sign-in (code {}, {}).", int(&back, 0) as i32, int(&back, 4) as i32))) }
+            handle = int(&back, 17);
+            back = Form::new(32).int(0, 401).int(4, FINE as u32).bytes(12, &back[12..13]).0;
+        }
         let (newer, result) = (self.ticket.version >= 2, int(&back, 4) as i32);
         let refused = |code: i32| match code {
-            -11 | -12 => Fail::new(Kind::Login, if self.away { WRONG } else { WRONG_HERE }),
+            // With a ticket the password was accepted before. This says that the ticket has run out.
+            -11 | -12 if !newer => Fail::new(Kind::Login, if self.away { WRONG } else { WRONG_HERE }),
             _ => other(format!("The camera refused to send video (code {code}).")),
         };
         let expected = match (newer, self.away) { (true, _) => 401, (false, true) => 2002, _ => 0x1001 };
         if int(&back, 0) != expected { return Err(refused(int(&back, 0) as i32)) }
-        if newer && !matches!(result, 402 | FINE) { return Err(refused(if result == 101 { int(&back, 8) as i32 } else { result })) }
+        // V380's app takes every other answer for a yes. Relays say 1001 or 100, cameras at home 402.
+        if newer && (result == 101 || result < 0) { return Err(refused(if result == 101 { int(&back, 8) as i32 } else { result })) }
         if !newer && self.away && result == 101 { return Err(refused(int(&back, 8) as i32)) }
-        // Relays send up to 256 bytes here. What comes after those would be video, but only once it is asked for.
-        sock.set_read_timeout(Some(Duration::from_millis(300)))?;
+        // Relays send up to 256 bytes here, and always do for newer firmware. What comes after those would be video, but only once it is asked for.
+        let full = newer && self.away && result == FINE && back[12] >= 21 && handle == self.ticket.handle;
+        sock.set_read_timeout(Some(Duration::from_millis(if full { 3000 } else { 300 })))?;
         let mut more = [0; 224];
         let mut extra = 0;
         while extra < more.len() { match sock.read(&mut more[extra..]) { Ok(n) if n > 0 => extra += n, _ => break } }
         let start = Form::new(256);
-        let start = if newer { start.int(0, 303).int(4, 0x3001) }
+        let start = if newer { start.int(0, if self.away && self.ticket.model == LONG { 333 } else { 303 }).int(4, 0x3001) }
             else if self.away { start.int(0, 1003).int(4, 0x3001) } else { start.int(0, 0x2001).int(4, 0x3001) };
-        sock.write_all(&start.0)?;
-        sock.set_read_timeout(Some(Duration::from_secs(12)))?;
+        sock.write_all(&start.0).map_err(|e| lost(3, e))?;
+        sock.set_read_timeout(Some(Duration::from_secs(if self.away { 6 } else { 12 })))?;
         let kind = back[12];
         Ok(match (newer, self.away) {
-            (true, true) => (sock, Cut::Chunks, kind, false),
-            (true, false) => { let (f, fast) = (back[22], back[23] == 1); (sock, Cut::Chunks, f, fast) }
-            (false, true) if kind >= 13 => (sock, Cut::Chunks, 13, false),
-            (false, true) if kind == 2 => (sock, Cut::Loose, 13, false),
-            _ => match int(&back, 16) { v if v >= 13 && !self.away => (sock, Cut::Chunks, 13, false), 2 if !self.away => (sock, Cut::Loose, 13, false), _ => (sock, Cut::Fixed, 13, false) },
+            (true, true) => (sock, Cut::Chunks, kind, false, handle),
+            // Always the newer kind of frame here. The firmware tells how they are encrypted.
+            (true, false) => { let (f, fast) = (short(&back, 8).clamp(20, 255) as u8, back[22] == 1); (sock, Cut::Home, f, fast, handle) }
+            (false, true) if kind >= 13 => (sock, Cut::Chunks, 13, false, handle),
+            (false, true) if kind == 2 => (sock, Cut::Loose, 13, false, handle),
+            _ => match int(&back, 16) { v if v >= 13 && !self.away => (sock, Cut::Chunks, 13, false, handle), 2 if !self.away => (sock, Cut::Loose, 13, false, handle), _ => (sock, Cut::Fixed, 13, false, handle) },
         })
     }
     /// Show the camera's video until the connection ends or `stop` is set. `quality` as in `v380::play`.
     pub fn play(&self, quality: u8, stop: &AtomicBool, sink: &mut dyn Sink, steer: &Steer) -> Res<()> {
-        let (mut sock, cut, firmware, fast) = self.begin(quality > 1)?;
-        let result = self.watch(&mut sock, cut, firmware, fast, stop, sink, steer);
+        let start = Instant::now();
+        let mut shown = 0;
+        // Relays drop the first connections now and then. V380's app simply asks again.
+        let why = loop {
+            match self.once(quality, stop, sink, steer, &mut shown) {
+                Err(e) if self.away && shown == 0 && e.kind != Kind::Login && !stop.load(Ordering::Relaxed) => {
+                    if start.elapsed() > Duration::from_secs(10) { break e }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        };
+        match self.home.and_then(|port| nearby(&self.who, port)) {
+            Some(line) => line.and_then(|l| l.once(quality, stop, sink, steer, &mut shown))
+                .map_err(|e| if shown == 0 { other(format!("{} On this Wi-Fi: {}", why.text, e.text)) } else { e }),
+            None => Err(why),
+        }
+    }
+    fn once(&self, quality: u8, stop: &AtomicBool, sink: &mut dyn Sink, steer: &Steer, shown: &mut u32) -> Res<()> {
+        let (mut sock, cut, firmware, fast, handle) = self.begin(quality > 1)?;
+        let result = self.watch(&mut sock, cut, firmware, fast, handle, stop, sink, steer, shown);
         let _ = sock.shutdown(Shutdown::Both);
         result
     }
     #[allow(clippy::too_many_arguments)]
-    fn watch(&self, sock: &mut TcpStream, cut: Cut, mut firmware: u8, mut fast: bool, stop: &AtomicBool, sink: &mut dyn Sink, steer: &Steer) -> Res<()> {
+    fn watch(&self, sock: &mut TcpStream, cut: Cut, mut firmware: u8, mut fast: bool, handle: u32, stop: &AtomicBool, sink: &mut dyn Sink, steer: &Steer, shown: &mut u32) -> Res<()> {
         let mut reader = std::io::BufReader::with_capacity(1 << 15, sock.try_clone()?);
-        let (mut joiner, key, start, mut turned) = (Joiner::default(), media_key(self.ticket.handle), Instant::now(), Instant::now());
-        let (mut whole, mut shown, mut heard, mut clock, mut any) = (false, 0u32, None::<Option<Audio>>, 0u64, Instant::now());
+        let (mut joiner, key, start, mut turned) = (Joiner::default(), media_key(handle), Instant::now(), Instant::now());
+        let (mut whole, mut heard, mut clock, mut any) = (false, None::<Option<Audio>>, 0u64, Instant::now());
+        let mut asked;
+        let mut sorter = crate::mp4::Sorter::default();
+        let puzzle = |f: u8, kind: u16, d: &[u8]| other(format!("The camera's video could not be read (version {}, type {}, firmware {f}, frame {kind}, starts {}).",
+            self.ticket.version, self.ticket.model, hex(&d[..d.len().min(6)])));
         // Nothing heard yet. The first piece of sound says what it is.
         sink.ready(None, "");
         while !stop.load(Ordering::Relaxed) {
@@ -428,8 +537,12 @@ impl Line {
                 turned = Instant::now();
                 sock.write_all(&turn(way))?;
             } }
-            if any.elapsed() > Duration::from_secs(15) { return Err(other(if shown == 0 { "The camera sent no video." } else { "The video stopped." })) }
-            let mut data = match piece(&mut reader, cut, &mut joiner)? {
+            if any.elapsed() > Duration::from_secs(15) { return Err(other(if *shown == 0 { "The camera sent no video." } else { "The video stopped." })) }
+            asked = Instant::now();
+            let got = piece(&mut reader, cut, &mut joiner);
+            // Before the first picture, say how it ended.
+            let ended = |e: Fail| if *shown == 0 && e.text == Fail::from(std::io::Error::from(ErrorKind::UnexpectedEof)).text { self.lost(3, asked.elapsed() > Duration::from_secs(5)) } else { e };
+            let mut data = match got.map_err(ended)? {
                 Piece::Frame { data, after_loss } => { if after_loss { whole = false } data }
                 Piece::Size { firmware: f, fast: s } => { if let Some(f) = f { firmware = f } fast |= s; continue }
                 Piece::Nothing => continue,
@@ -451,24 +564,18 @@ impl Line {
                 91..=96 => {}
                 _ => {
                     if sealed && !has_mark(f.data) { unseal(f.data, &key, firmware, false) }
-                    if !has_mark(f.data) { whole = false; if shown == 0 && start.elapsed() > Duration::from_secs(15) { return Err(damaged()) } continue }
+                    if !has_mark(f.data) { whole = false; if *shown == 0 && start.elapsed() > Duration::from_secs(15) { return Err(puzzle(firmware, f.kind, f.data)) } continue }
                     let parts = nals(f.data);
-                    // The first unit of an H.265 key picture is its VPS, a number H.264 never uses.
-                    if parts.first().is_some_and(|n| n[0] & 0x81 == 0 && n[0] >> 1 == 32) {
-                        return Err(other("The camera sends H.265 video here. Choose H.264 in the camera's own settings."));
-                    }
-                    let find = |kind: u8| parts.iter().find(|n| n[0] & 31 == kind);
-                    if let (Some(sps), Some(pps)) = (find(7), find(8)) { sink.params(sps, pps) }
-                    let picture: Vec<Vec<u8>> = parts.iter().filter(|n| matches!(n[0] & 31, 1..=5)).map(|n| n.to_vec()).collect();
+                    let crate::mp4::Sorted { params, picture, key: first } = sorter.sort(&parts);
+                    if let Some(p) = params { sink.params(p) }
                     if picture.is_empty() { continue }
-                    let first = picture.iter().any(|n| n[0] & 31 == 5);
                     whole |= first;
                     any = Instant::now();
                     if !whole { continue }
                     // Older firmware sends no time, only how many pictures a second to expect.
                     clock += 90_000 / if (1..=60).contains(&f.rate) { f.rate as u64 } else { 15 };
                     sink.picture(&picture, if f.stamp > 0 { f.stamp.wrapping_mul(90) } else { clock } as u32, first);
-                    shown += 1;
+                    *shown += 1;
                 }
             }
         }
@@ -489,11 +596,11 @@ pub(crate) mod tests {
     const SPS: [u8; 24] = [0x27,0x4d,0xe0,0x28,0x8d,0x68,0x05,0x00,0x7e,0x9d,0x24,0x7e,0x68,0xc9,0x2c,0x81,0x3d,0xb6,0x93,0x0e,0x68,0xe8,0x4e,0xc8];
 
     /// One pretend camera, behind a pretend dispatch server and relay, and at home. All on one port, told apart by the first bytes.
-    pub struct World { pub user: String, pub password: String, pub logins: u32, pub version: u32, pub firmware: u8, pub kind: u8, pub json: bool, pub offline: bool, pub home: bool,
+    pub struct World { pub user: String, pub password: String, pub logins: u32, pub version: u32, pub firmware: u8, pub kind: u8, pub json: bool, pub offline: bool, pub model: u8, pub drops: u32, pub expired: bool,
         /// Real H.264 key pictures to show in place of made-up ones.
         pub film: Vec<Vec<u8>>, pub turns: Vec<[u8; 16]>, pub asked: Vec<Vec<u8>> }
     impl Default for World {
-        fn default() -> World { World { user: "keeper".into(), password: "gate-key-1".into(), logins: 0, version: 31, firmware: 20, kind: 0, json: true, offline: false, home: false, film: vec![], turns: vec![], asked: vec![] } }
+        fn default() -> World { World { user: "keeper".into(), password: "gate-key-1".into(), logins: 0, version: 31, firmware: 20, kind: 0, json: true, offline: false, model: 0, drops: 0, expired: false, film: vec![], turns: vec![], asked: vec![] } }
     }
     pub type Shared = Arc<Mutex<World>>;
     const DEVICE: u32 = 5;
@@ -536,52 +643,80 @@ pub(crate) mod tests {
                 let q: Value = serde_json::from_slice(&body).unwrap();
                 let p = &q["params"];
                 assert_eq!((&q["method"], &p["deviceId"], &p["port"]), (&json!("login"), &json!(DEVICE), &json!(8800)));
+                assert_eq!(p["domain"], "5.nvdvr.net");
                 let out = if world.lock().unwrap().offline { json!({"id": q["id"], "result": {"code": 1002, "errorId": -1}}) } else {
                     let value = judge(p["username"].as_str().unwrap(), &open(&unb64(p["password"].as_str().unwrap()).unwrap(), p["randomKey"].as_str().unwrap().as_bytes()));
-                    json!({"id": q["id"], "result": {"code": 1001, "errorId": value}, "v380": {"handle": HANDLE as i32, "session": 77, "version": version}})
+                    json!({"id": q["id"], "result": {"code": 1001, "errorId": value}, "v380": {"handle": HANDLE as i32, "session": 77, "version": version, "type": world.lock().unwrap().model}})
                 }.to_string();
                 c.write_all(&[&LOGIN_JSON.to_le_bytes()[..], &(out.len() as u32 + 1).to_le_bytes(), out.as_bytes(), &[0]].concat()).unwrap();
             }
             LOGIN_PLAIN => {
-                let home = world.lock().unwrap().home;
-                let q = take(&mut c, if home { 520 } else { 256 });
+                let mut q = take(&mut c, 256);
+                let home = int(&q, 4) == 120;
+                if home { q.resize(520, 0); c.read_exact(&mut q[256..]).unwrap() } else { assert_eq!(text(&q[17..67]), "5.nvdvr.net") }
+                if home && version == 0 { return c.write_all(&Form::new(256).int(0, -100i32 as u32).0).unwrap() }
                 let (user, key, sealed) = if home { (49, 81, &q[97..]) } else { (71, 103, &q[119..231]) };
                 assert_eq!(int(&q, 13), DEVICE);
                 let sealed = &sealed[..sealed.iter().rposition(|b| *b != 0).unwrap() / 16 * 16 + 16];
-                if world.lock().unwrap().offline { return c.write_all(&Form::new(256).int(0, 1168).int(4, 1002).0).unwrap() }
+                if !home && world.lock().unwrap().offline { return c.write_all(&Form::new(256).int(0, 1168).int(4, 1002).int(8, -1i32 as u32).0).unwrap() }
                 let value = judge(&text(&q[user..user + 32]), &open(sealed, &q[key..key + 16]));
                 let result = if home { [1011, 1012, 0, 1001][value as usize - 100] } else { 1001 };
-                c.write_all(&Form::new(256).int(0, 1168).int(4, result).int(8, value).bytes(12, &[version as u8]).int(13, HANDLE).int(17, 77).0).unwrap();
+                c.write_all(&Form::new(256).int(0, 1168).int(4, result).int(8, value).bytes(12, &[version as u8]).int(13, HANDLE).int(17, 77).bytes(123, &[world.lock().unwrap().model]).0).unwrap();
+            }
+            167 => {
+                let q = take(&mut c, 520);
+                assert_eq!((version, int(&q, 108)), (0, DEVICE));
+                let value = judge(&text(&q[8..58]), text(&q[58..108]).as_bytes());
+                c.write_all(&Form::new(520).int(0, 168).int(8, value).0).unwrap();
             }
             301 | 1002 | 0x1001 => {
                 let q = take(&mut c, 256);
-                let (home, kind, firmware) = { let mut w = world.lock().unwrap(); w.asked.push(q.clone()); (w.home, w.kind, w.firmware) };
+                let home = command == 0x1001 || command == 301 && int(&q, 4) != 1002;
+                if !home { let mut w = world.lock().unwrap(); if w.drops > 0 { w.drops -= 1; return } }
+                let (kind, firmware) = { let mut w = world.lock().unwrap(); w.asked.push(q.clone()); (w.kind, w.firmware) };
                 let handle = match (command, home) { (301, false) => { assert_eq!((int(&q, 62), int(&q, 70)), (DEVICE, 77)); int(&q, 66) } (301, true) => int(&q, 14), _ => HANDLE };
                 assert_eq!(handle, HANDLE);
                 let back = match (command, home) {
-                    (301, false) => Form::new(256).int(0, 401).int(4, 1001).bytes(12, &[firmware]),
-                    (301, true) => Form::new(32).int(0, 401).int(4, 402).bytes(22, &[firmware, 1]),
+                    (301, false) => Form::new(256).int(0, 401).int(4, if firmware == 20 { 100 } else { 1001 }).bytes(12, &[firmware]),
+                    (301, true) => Form::new(32).int(0, 401).int(4, 402).short(8, firmware as u16).bytes(22, &[1, 16, 1]),
                     (1002, _) => Form::new(32).int(0, 2002).int(4, 0).bytes(12, &[kind]),
                     _ => Form::new(32).int(0, 0x1001).int(16, kind as u32),
                 };
-                c.write_all(&back.0).unwrap();
+                if !home && world.lock().unwrap().expired {
+                    c.write_all(&Form::new(32).int(0, 401).int(4, 101).int(8, -11i32 as u32).0).unwrap();
+                    let mut q = vec![0; 256];
+                    c.read_exact(&mut q).unwrap();
+                    assert_eq!((int(&q, 0), int(&q, 4), int(&q, 62), text(&q[66..98]), int(&q, 226), int(&q, 230)), (302, 1002, DEVICE, "keeper".into(), HANDLE, 77));
+                    let sealed = &q[114..226];
+                    let sealed = &sealed[..sealed.iter().rposition(|b| *b != 0).unwrap() / 16 * 16 + 16];
+                    assert_eq!(open(sealed, &q[98..114]), b"gate-key-1");
+                    c.write_all(&Form::new(256).int(0, 402).int(4, 100).bytes(12, &[firmware]).int(17, HANDLE + 9).int(21, 78).0).unwrap();
+                }
+                // The rest of newer firmware's answer can come late.
+                else if !home && command == 301 && firmware >= 21 {
+                    c.write_all(&back.0[..32]).unwrap();
+                    std::thread::sleep(Duration::from_millis(700));
+                    c.write_all(&[0x55; 224]).unwrap();
+                }
+                else { c.write_all(&back.0).unwrap(); }
                 let mut start = vec![0; 256];
                 c.read_exact(&mut start).unwrap();
-                assert_eq!((int(&start, 0), int(&start, 4)), (match command { 301 => 303, 1002 => 1003, _ => 0x2001 }, 0x3001));
-                let (cut, firmware) = if command == 301 || kind >= 13 { (Cut::Chunks, if command == 301 { firmware } else { 13 }) } else if kind == 2 { (Cut::Loose, 13) } else { (Cut::Fixed, 13) };
+                assert_eq!((int(&start, 0), int(&start, 4)), (match command { 301 if !home && world.lock().unwrap().model == 22 => 333, 301 => 303, 1002 => 1003, _ => 0x2001 }, 0x3001));
+                let (cut, firmware) = if command == 301 && home { (Cut::Home, firmware) } else if command == 301 || kind >= 13 { (Cut::Chunks, if command == 301 { firmware } else { 13 }) } else if kind == 2 { (Cut::Loose, 13) } else { (Cut::Fixed, 13) };
                 let (mut ears, w) = (c.try_clone().unwrap(), world.clone());
                 std::thread::spawn(move || { let mut t = [0; 16]; while ears.read_exact(&mut t).is_ok() { w.lock().unwrap().turns.push(t) } });
-                let _ = film(&mut c, &world, cut, firmware, command == 301 && version >= SEALED && firmware >= 20);
+                let _ = film(&mut c, &world, cut, firmware, !home && world.lock().unwrap().model == 22, command == 301 && version >= SEALED && firmware >= 20);
             }
             other => panic!("unexpected {other:#x}"),
         }
     }
-    fn film(c: &mut TcpStream, world: &Shared, cut: Cut, firmware: u8, sealed: bool) -> std::io::Result<()> {
+    fn film(c: &mut TcpStream, world: &Shared, cut: Cut, firmware: u8, long: bool, sealed: bool) -> std::io::Result<()> {
         let mut sequence = 0u8;
+        let real = world.lock().unwrap().film.clone();
         let mut send = |c: &mut TcpStream, kind: u16, n: u32, body: &[u8]| -> std::io::Result<()> {
             let mut body = body.to_vec();
             if sealed {
-                let aes = aes::Aes128::new(GenericArray::from_slice(&media_key(HANDLE)));
+                let aes = aes::Aes128::new(GenericArray::from_slice(&media_key(if world.lock().unwrap().expired { HANDLE + 9 } else { HANDLE })));
                 let parts: Vec<_> = if matches!(kind, 21..=26) { vec![(0, body.len() / 16 * 16)] } else if firmware == 21 { vec![(0, body.len().min(2048) / 16 * 16)] }
                     else { (0..).map(|i| (i * 80, i * 80 + 64)).take_while(|r| r.1 <= body.len()).collect() };
                 for (a, b) in parts { for block in body[a..b].chunks_exact_mut(16) { aes.encrypt_block(GenericArray::from_mut_slice(block)) } }
@@ -591,22 +726,22 @@ pub(crate) mod tests {
             else { all.extend(15u32.to_le_bytes()); all.extend((kind as u32).to_le_bytes()); if kind >= 50 { all.extend([9; 4]) } }
             all.extend(body);
             sequence = sequence.wrapping_add(1);
-            let room = if cut == Cut::Chunks { 500 } else { 404 };
+            let numbered = matches!(cut, Cut::Chunks | Cut::Home);
+            let room = if long { 4000 } else if numbered { 500 } else { 404 };
             let count = all.len().div_ceil(room);
             for (i, part) in all.chunks(room).enumerate() {
                 // One piece of picture 13 goes missing.
-                if n == 13 && !matches!(kind, 22 | 93) && i == 0 { continue }
+                if n == 13 && real.is_empty() && !matches!(kind, 22 | 93) && i == 0 { continue }
                 let mut p = vec![0x7f, kind as u8, sequence];
-                if cut == Cut::Chunks { for v in [count, i, part.len()] { p.extend((v as u16).to_le_bytes()) } p.resize(12, 0); p.extend(part) }
+                if numbered { for v in [count, i, part.len()] { p.extend((v as u16).to_le_bytes()) } p.resize(12, 0); p.extend(part) }
                 else { p.extend([i as u8, count as u8]); p.extend((part.len() as u16).to_le_bytes()); p.push(0); p.extend(part); if cut == Cut::Fixed { p.resize(412, 0) } }
                 c.write_all(&p)?;
             }
             Ok(())
         };
-        let real = world.lock().unwrap().film.clone();
-        let size = match cut { Cut::Chunks => 12, Cut::Loose => 8, Cut::Fixed => 412 };
+        let size = match cut { Cut::Chunks | Cut::Home => 12, Cut::Loose => 8, Cut::Fixed => 412 };
         for n in 1u32.. {
-            c.write_all(&Form::new(size).bytes(0, &[0x6f]).0)?;
+            c.write_all(&Form::new(size).bytes(0, &[if long { 0x4f } else { 0x6f }]).0)?;
             if cut == Cut::Chunks && n == 3 { c.write_all(&Form::new(12).bytes(0, &[0x1f]).short(1, 1280).short(3, 720).bytes(5, &[firmware, 0]).0)?; c.write_all(&Form::new(17).bytes(0, &[0x2f, firmware]).short(2, 5).0)?; }
             if !real.is_empty() { send(c, if firmware >= 20 { 0 } else { 50 }, n, &real[n as usize % real.len()])?; }
             else {
@@ -627,7 +762,7 @@ pub(crate) mod tests {
 
     struct Seen { sizes: Vec<(usize, u32, bool)>, sound: usize, rate: u32, size: (u32, u32), stop: Arc<AtomicBool> }
     impl Sink for Seen {
-        fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps).unwrap() }
+        fn params(&mut self, p: crate::mp4::Params) { self.size = (p.width, p.height) }
         fn picture(&mut self, n: &[Vec<u8>], time: u32, key: bool) {
             assert!(n.len() == 1 && n[0][1..].iter().enumerate().all(|(i, b)| *b == (i % 250) as u8 + 2), "a damaged picture");
             self.sizes.push((n[0].len(), time, key));
@@ -661,11 +796,11 @@ pub(crate) mod tests {
     fn every_kind_of_camera() {
         // Login version, firmware or kind, through the relay or at home, with the newer login or only the older one.
         let cases = [(31, 20, 0, false, true), (31, 21, 0, false, true), (33, 22, 0, false, false), (12, 20, 0, false, true), (3, 13, 0, false, true),
-            (1, 0, 0, false, true), (1, 0, 2, false, false), (1, 0, 13, false, true), (31, 20, 0, true, false), (12, 13, 0, true, false), (1, 0, 1, true, false), (1, 0, 2, true, false), (1, 0, 13, true, false)];
+            (1, 0, 0, false, true), (1, 0, 2, false, false), (1, 0, 13, false, true), (31, 20, 0, true, false), (12, 20, 0, true, false), (32, 21, 0, true, false), (32, 22, 0, true, false), (1, 0, 1, true, false), (1, 0, 2, true, false), (1, 0, 13, true, false), (0, 0, 0, true, false), (0, 0, 13, true, false)];
         std::thread::scope(|s| for (version, firmware, kind, home, json) in cases { s.spawn(move || {
             let note = format!("version {version}, firmware {firmware}, kind {kind}, home {home}");
-            let (port, world) = server(World { version, firmware, kind, home, json, ..Default::default() });
-            let line = if home { at_home("127.0.0.1", port, &who("gate-key-1")) } else { away(&Servers::pretend(port), &who("gate-key-1"), &|_| true) };
+            let (port, world) = server(World { version, firmware, kind, json, ..Default::default() });
+            let line = if home { at_home("127.0.0.1", port, &who("gate-key-1")) } else { away(&Servers::pretend(port), &who("gate-key-1"), &|_| true, &Vec::new) };
             let seen = check(line.unwrap_or_else(|e| panic!("{note}: {}", e.text)), &note);
             assert_eq!(seen.rate, if home && version >= 2 { 16000 } else { 8000 }, "{note}");
             std::thread::sleep(Duration::from_millis(100));
@@ -674,16 +809,90 @@ pub(crate) mod tests {
         }); });
     }
     #[test]
+    fn long_packets_and_dropped_connections() {
+        std::thread::scope(|s| for json in [true, false] { s.spawn(move || {
+            let (port, _) = server(World { json, model: 22, drops: 2, ..Default::default() });
+            check(away(&Servers::pretend(port), &who("gate-key-1"), &|_| true, &Vec::new).unwrap_or_else(|e| panic!("{}", e.text)), "type 22");
+        }); });
+        // Signing in and video have their own ports. The first one hangs up when asked for video.
+        let (sign_in, _) = server(World { drops: u32::MAX, ..Default::default() });
+        let (video, _) = server(World { json: false, ..Default::default() });
+        check(away(&Servers { plain_port: video, ..Servers::pretend(sign_in) }, &who("gate-key-1"), &|_| true, &Vec::new).unwrap_or_else(|e| panic!("{}", e.text)), "two ports");
+        let (port, _) = server(World { expired: true, ..Default::default() });
+        check(away(&Servers::pretend(port), &who("gate-key-1"), &|_| true, &Vec::new).unwrap_or_else(|e| panic!("{}", e.text)), "a ticket that ran out");
+        // The relay never gives video. The message says where it stopped; the camera at home steps in when allowed.
+        let (port, world) = server(World { drops: u32::MAX, ..Default::default() });
+        let line = || away(&Servers::pretend(port), &who("gate-key-1"), &|_| true, &Vec::new).unwrap_or_else(|e| panic!("{}", e.text));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut none = Seen { sizes: vec![], sound: 0, rate: 0, size: (0, 0), stop: stop.clone() };
+        let e = line().once(1, &stop, &mut none, &Steer::default(), &mut 0).unwrap_err().text;
+        assert!(e.contains("closed the connection before the video (step 2") && e.contains("version 31, type 0"), "{e}");
+        know("127.0.0.1", Some(Account { device: 5, ..who("gate-key-1") }));
+        let seen = check(line().or_home(port), "home after the relay");
+        know("127.0.0.1", None);
+        assert!(seen.sizes.len() > 24 && world.lock().unwrap().drops < u32::MAX - 5);
+    }
+    /// Real H.265 pictures, from the relay and at home, up to a finished recording.
+    #[test]
+    fn h265() {
+        struct Film { params: Option<crate::mp4::Params>, frames: Vec<(Vec<u8>, bool)>, stop: Arc<AtomicBool> }
+        impl Sink for Film {
+            fn params(&mut self, p: crate::mp4::Params) { self.params = Some(p) }
+            fn picture(&mut self, n: &[Vec<u8>], _: u32, key: bool) {
+                self.frames.push((n.iter().flat_map(|n| (n.len() as u32).to_be_bytes().into_iter().chain(n.iter().copied())).collect(), key));
+                if self.frames.len() >= 30 { self.stop.store(true, Ordering::Relaxed) }
+            }
+            fn audio(&mut self, _: &Audio, _: &[u8]) {}
+            fn ready(&mut self, _: Option<&Audio>, _: &str) {}
+        }
+        for home in [true, false] {
+            let (port, _) = server(World { version: 32, model: 80, firmware: 21, film: crate::mp4::tests::h265_clip(), ..Default::default() });
+            let line = if home { at_home("127.0.0.1", port, &who("gate-key-1")) } else { away(&Servers::pretend(port), &who("gate-key-1"), &|_| true, &Vec::new) };
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut film = Film { params: None, frames: vec![], stop: stop.clone() };
+            line.unwrap_or_else(|e| panic!("{}", e.text)).play(1, &stop, &mut film, &Steer::default()).unwrap_or_else(|e| panic!("{}", e.text));
+            let params = film.params.unwrap();
+            assert!(params.is_h265() && (params.width, params.height) == (320, 180) && film.frames[0].1);
+            // For looking at with other players: CAMVIEWER_CLIPS=<folder>
+            let Ok(folder) = std::env::var("CAMVIEWER_CLIPS") else { continue };
+            let folder = std::path::Path::new(&folder);
+            let mut live = crate::mp4::header(&params);
+            let mut writer = crate::mp4::Writer::new(folder, if home { "home" } else { "relay" }, params).unwrap();
+            for (i, (data, key)) in film.frames.iter().enumerate() {
+                live.extend(crate::mp4::fragment(i as u32 + 1, i as u64 * 6000, 6000, *key, data));
+                writer.add(data, 6000, *key).unwrap();
+            }
+            writer.finish().unwrap();
+            std::fs::write(folder.join(if home { "home.live" } else { "relay.live" }), live).unwrap();
+        }
+    }
+    #[test]
     fn turned_away() {
         let (port, world) = server(World::default());
         let s = Servers::pretend(port);
-        assert!(away(&s, &who("wrong"), &|_| true).is_err_and(|e| e.kind == Kind::Login));
+        assert!(away(&s, &who("wrong"), &|_| true, &Vec::new).is_err_and(|e| e.kind == Kind::Login));
         assert_eq!(world.lock().unwrap().logins, 1, "a wrong password is tried once, not at every relay");
-        assert!(away(&s, &who("gate-key-1"), &|_| false).is_err_and(|e| e.text.contains("named no server")));
+        assert!(away(&s, &who("gate-key-1"), &|_| false, &Vec::new).is_err_and(|e| e.text.contains("named no server")));
         world.lock().unwrap().offline = true;
-        assert!(away(&s, &who("gate-key-1"), &|_| true).is_err_and(|e| e.text.contains("offline")));
-        let (port, _) = server(World { home: true, ..Default::default() });
-        assert!(at_home("127.0.0.1", port, &who("wrong")).is_err_and(|e| e.kind == Kind::Login));
+        assert!(away(&s, &who("gate-key-1"), &|_| true, &Vec::new).is_err_and(|e| e.text.contains("offline") && e.text.contains("1002, -1")));
+        // The usual relays do not have the camera, or there are none. Another one does.
+        world.lock().unwrap().offline = false;
+        assert!(away(&s, &who("gate-key-1"), &|_| false, &|| vec!["127.0.0.1".into()]).is_ok());
+        for version in [31, 0] {
+            let (port, world) = server(World { version, offline: true, ..Default::default() });
+            assert!(at_home("127.0.0.1", port, &who("wrong")).is_err_and(|e| e.kind == Kind::Login));
+            assert_eq!(world.lock().unwrap().logins, 1);
+            assert!(at_home("127.0.0.1", port, &who("gate-key-1")).is_ok(), "a camera V380 cannot see still answers at home");
+        }
+        // The md5 without its first and last 8 letters, in base64.
+        let long = as_sent(&who(&"0123456789".repeat(3)));
+        assert_eq!((long.password.len(), as_sent(&long) == long, as_sent(&who("short")).password), (24, true, "short".into()));
+        assert_eq!(long.password, "YWRlZTlmYjU3YjY3OTY1Nw==");
+        // A relay's reason is told as it is, not as "offline".
+        for (value, login, words) in [(0, true, "password"), (1, true, "password"), (-1, false, "offline"), (-9, false, "offline"), (-11, false, "refused")] {
+            let (Final(e) | Elsewhere(e)) = turned_down(1002, value);
+            assert!((e.kind == Kind::Login) == login && e.text.contains(words), "{value}: {}", e.text);
+        }
         assert!(at_home("8.8.8.8", 8800, &who("x")).is_err());
         assert!(beside("127.0.0.1").is_none());
     }
@@ -698,7 +907,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn damage() {
-        for cut in [Cut::Fixed, Cut::Loose, Cut::Chunks] {
+        for cut in [Cut::Fixed, Cut::Loose, Cut::Chunks, Cut::Home] {
             for seed in 0..2000u32 {
                 let mut x = seed.wrapping_mul(2654435761) | 1;
                 let mut data: Vec<u8> = (0..900).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();

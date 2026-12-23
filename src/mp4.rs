@@ -32,13 +32,45 @@ impl Bits {
     fn se(&mut self) -> Option<i32> { let v = self.ue()? as i64; Some((if v % 2 == 1 { (v + 1) / 2 } else { -v / 2 }) as i32) }
 }
 
-/// Picture width and height from an H.264 sequence parameter set.
-pub fn size(sps: &[u8]) -> Option<(u32, u32)> {
+/// The bytes without those that only keep start codes out of the data.
+fn plain(sps: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(sps.len());
     for (i, &b) in sps.iter().enumerate() {
-        if i >= 2 && b == 3 && sps[i - 1] == 0 && sps[i - 2] == 0 { continue }      // emulation prevention
+        if i >= 2 && b == 3 && sps[i - 1] == 0 && sps[i - 2] == 0 { continue }
         data.push(b);
     }
+    data
+}
+/// What an H.265 sequence parameter set says about the video.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hevc { vps: Vec<u8>, profile: [u8; 12], layers: u8, nested: bool, chroma: u8, luma_depth: u8, chroma_depth: u8 }
+fn hevc(vps: &[u8], sps: &[u8]) -> Option<(Hevc, u32, u32)> {
+    let data = plain(sps);
+    let profile = data.get(3..15)?.try_into().ok()?;
+    let mut r = Bits { data, at: 20 };
+    let (more, nested) = (r.bits(3)?, r.bit()? == 1);
+    r.at = 15 * 8;
+    let mut given = vec![];
+    for i in 0..if more > 0 { 8 } else { 0 } { let g = (r.bit()?, r.bit()?); if i < more { given.push(g) } }
+    for (profile, level) in given { r.at += (profile * 88 + level * 8) as usize }
+    r.ue()?;
+    let chroma = r.ue()?;
+    if chroma == 3 { r.bit()?; }
+    let (w, h) = (r.ue()?, r.ue()?);
+    let (mut cw, mut ch) = (0u32, 0u32);
+    if r.bit()? == 1 {
+        cw = r.ue()?.checked_add(r.ue()?)?.checked_mul(if chroma == 1 || chroma == 2 { 2 } else { 1 })?;
+        ch = r.ue()?.checked_add(r.ue()?)?.checked_mul(if chroma == 1 { 2 } else { 1 })?;
+    }
+    let (luma, colour) = (r.ue()?, r.ue()?);
+    let (w, h) = (w.checked_sub(cw)?, h.checked_sub(ch)?);
+    if chroma > 3 || luma > 8 || colour > 8 || !(16..=8192).contains(&w) || !(16..=8192).contains(&h) { return None }
+    Some((Hevc { vps: vps.into(), profile, layers: more as u8 + 1, nested, chroma: chroma as u8, luma_depth: luma as u8, chroma_depth: colour as u8 }, w, h))
+}
+
+/// Picture width and height from an H.264 sequence parameter set.
+pub fn size(sps: &[u8]) -> Option<(u32, u32)> {
+    let data = plain(sps);
     let profile = *data.get(1)?;
     let mut r = Bits { data, at: 32 };
     r.ue()?;
@@ -82,19 +114,76 @@ pub fn size(sps: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Params { pub sps: Vec<u8>, pub pps: Vec<u8>, pub width: u32, pub height: u32 }
+pub struct Params { sps: Vec<u8>, pps: Vec<u8>, pub width: u32, pub height: u32,
+    /// Only for H.265.
+    hevc: Option<Hevc> }
 impl Params {
-    pub fn codec(&self) -> String { format!("avc1.{:02X}{:02X}{:02X}", self.sps[1], self.sps[2], self.sps[3]) }
+    pub fn h264(sps: &[u8], pps: &[u8]) -> Option<Params> {
+        size(sps).map(|(width, height)| Params { sps: sps.into(), pps: pps.into(), width, height, hevc: None })
+    }
+    pub fn h265(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Params> {
+        hevc(vps, sps).map(|(more, width, height)| Params { sps: sps.into(), pps: pps.into(), width, height, hevc: Some(more) })
+    }
+    pub fn is_h265(&self) -> bool { self.hevc.is_some() }
+    /// The parameter sets, in the order decoders want them.
+    pub fn sets(&self) -> Vec<&[u8]> { self.hevc.iter().map(|h| &h.vps[..]).chain([&self.sps[..], &self.pps[..]]).collect() }
+    /// The name web pages know the format by.
+    pub fn codec(&self) -> String {
+        let Some(h) = &self.hevc else { return format!("avc1.{:02X}{:02X}{:02X}", self.sps[1], self.sps[2], self.sps[3]) };
+        let p = &h.profile;
+        let mut name = format!("hvc1.{}{}.{:X}.{}{}", ["", "A", "B", "C"][p[0] as usize >> 6], p[0] & 31,
+            u32::from_be_bytes([p[1], p[2], p[3], p[4]]).reverse_bits(), if p[0] & 32 > 0 { 'H' } else { 'L' }, p[11]);
+        for b in &p[5..11 - p[5..11].iter().rev().take_while(|b| **b == 0).count()] { name += &format!(".{b:X}") }
+        name
+    }
+    /// How the video is described inside an MP4 file.
+    fn entry(&self) -> (&'static [u8; 4], Vec<u8>) {
+        let Some(h) = &self.hevc else {
+            let mut c = vec![1, self.sps[1], self.sps[2], self.sps[3], 0xFF, 0xE1];
+            c.extend((self.sps.len() as u16).to_be_bytes());
+            c.extend(&self.sps);
+            c.push(1);
+            c.extend((self.pps.len() as u16).to_be_bytes());
+            c.extend(&self.pps);
+            return (b"avc1", bx(b"avcC", &[&c]));
+        };
+        let mut c = vec![1];
+        c.extend(h.profile);
+        c.extend([0xF0, 0, 0xFC, 0xFC | h.chroma, 0xF8 | h.luma_depth, 0xF8 | h.chroma_depth, 0, 0, h.layers << 3 | (h.nested as u8) << 2 | 3, 3]);
+        for (kind, set) in [32u8, 33, 34].iter().zip(self.sets()) {
+            c.extend([0x80 | kind, 0, 1]);
+            c.extend((set.len() as u16).to_be_bytes());
+            c.extend(set);
+        }
+        (b"hvc1", bx(b"hvcC", &[&c]))
+    }
+}
+
+/// Sorts the units of one picture, in H.264 or H.265.
+#[derive(Default)]
+pub struct Sorter { hevc: bool }
+pub struct Sorted { pub params: Option<Params>, pub picture: Vec<Vec<u8>>, pub key: bool }
+impl Sorter {
+    pub fn sort(&mut self, parts: &[&[u8]]) -> Sorted {
+        // The first unit of an H.265 key picture is its VPS, a number H.264 never uses.
+        match parts.first() {
+            Some(n) if n[0] & 0x81 == 0 && n[0] >> 1 == 32 => self.hevc = true,
+            Some(n) if matches!(n[0], 0x67 | 0x47 | 0x27) => self.hevc = false,
+            _ => {}
+        }
+        let kind = |n: &[u8]| if self.hevc { n[0] >> 1 & 63 } else { n[0] & 31 };
+        let find = |k: u8| parts.iter().find(|n| kind(n) == k);
+        let params = if self.hevc { find(32).zip(find(33)).zip(find(34)).and_then(|((v, s), p)| Params::h265(v, s, p)) }
+            else { find(7).zip(find(8)).and_then(|(s, p)| Params::h264(s, p)) };
+        let picture: Vec<_> = parts.iter().filter(|n| if self.hevc { kind(n) <= 21 } else { matches!(kind(n), 1..=5) }).map(|n| n.to_vec()).collect();
+        let key = picture.iter().any(|n| if self.hevc { kind(n) >= 16 } else { kind(n) == 5 });
+        Sorted { params, picture, key }
+    }
 }
 
 fn trak(p: &Params, duration: u32, tables: &[Vec<u8>]) -> Vec<u8> {
     let (w, h) = (p.width as u16, p.height as u16);
-    let mut avcc = vec![1, p.sps[1], p.sps[2], p.sps[3], 0xFF, 0xE1];
-    avcc.extend((p.sps.len() as u16).to_be_bytes());
-    avcc.extend(&p.sps);
-    avcc.push(1);
-    avcc.extend((p.pps.len() as u16).to_be_bytes());
-    avcc.extend(&p.pps);
+    let (name, setup) = p.entry();
     let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
     entry.extend([0; 16]);
     entry.extend(w.to_be_bytes());
@@ -103,7 +192,7 @@ fn trak(p: &Params, duration: u32, tables: &[Vec<u8>]) -> Vec<u8> {
     entry.extend([0, 1]);
     entry.extend([0; 32]);
     entry.extend([0, 0x18, 0xFF, 0xFF]);
-    let stsd = bx(b"stsd", &[&w32(&[0, 1]), &bx(b"avc1", &[&entry, &bx(b"avcC", &[&avcc])])]);
+    let stsd = bx(b"stsd", &[&w32(&[0, 1]), &bx(name, &[&entry, &setup])]);
     let stbl = bx(b"stbl", &[&stsd, &tables.concat()]);
     let dinf = bx(b"dinf", &[&bx(b"dref", &[&w32(&[0, 1]), &bx(b"url ", &[&w32(&[1])])])]);
     let minf = bx(b"minf", &[&bx(b"vmhd", &[&w32(&[1, 0, 0])]), &dinf, &stbl]);
@@ -198,12 +287,11 @@ impl Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     pub fn params() -> Params {
         let sps = crate::util::unb64("J03gKI1oBQBboQAAAwABAAADACgPFCKg").unwrap();
-        let (width, height) = size(&sps).unwrap();
-        Params { sps, pps: crate::util::unb64("KO4DEkg=").unwrap(), width, height }
+        Params::h264(&sps, &crate::util::unb64("KO4DEkg=").unwrap()).unwrap()
     }
     #[test]
     fn camera_picture_size() {
@@ -211,6 +299,30 @@ mod tests {
         assert_eq!((p.width, p.height, p.codec().as_str()), (1280, 720, "avc1.4DE028"));
         for n in 0..p.sps.len() { let _ = size(&p.sps[..n]); }      // must never panic
         assert_eq!(size(&[0x67, 100, 0, 40, 0xFF]), None);
+    }
+    /// Twenty pictures of 320 by 180, the first and eleventh complete, each after its length.
+    pub fn h265_clip() -> Vec<Vec<u8>> {
+        let (mut rest, mut out) = (&include_bytes!("../assets/test-h265.bin")[..], vec![]);
+        while let Some((n, more)) = rest.split_first_chunk::<4>() {
+            let (picture, after) = more.split_at(u32::from_be_bytes(*n) as usize);
+            out.push(picture.to_vec());
+            rest = after;
+        }
+        out
+    }
+    #[test]
+    fn h265() {
+        let (clip, mut sorter) = (h265_clip(), Sorter::default());
+        let all: Vec<Sorted> = clip.iter().map(|p| sorter.sort(&crate::v380::nals(p))).collect();
+        assert_eq!(all.iter().map(|s| s.key).collect::<Vec<_>>(), (0..20).map(|i| i % 10 == 0).collect::<Vec<_>>());
+        assert!(all.iter().all(|s| s.picture.len() == 1 && s.params.is_some() == s.key));
+        let p = all[0].params.clone().unwrap();
+        assert_eq!((p.width, p.height, p.is_h265(), p.sets().len()), (320, 180, true, 3));
+        assert!(p.codec().starts_with("hvc1.1.6.L"), "{}", p.codec());
+        for n in 0..p.sps.len() { let _ = Params::h265(&[], &p.sps[..n], &[]); }      // must never panic
+        // H.264 afterwards is still told apart.
+        let old = params();
+        assert!(!sorter.sort(&old.sets()).params.unwrap().is_h265());
     }
     #[test]
     fn recording_layout() {

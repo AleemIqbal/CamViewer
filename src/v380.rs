@@ -22,7 +22,6 @@ const LOGIN: u32 = 0x30106;
 const NETCHECK: u64 = 0x30200;
 const STREAM: u32 = 0x30202;
 const MEDIA_INFO: u64 = 0x30204;
-const H264: u64 = 4;
 const AAC: u64 = 102;
 const ADPCM_BLOCK: usize = 256;
 pub const ACTION: u32 = 0x30308;
@@ -398,6 +397,7 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
     sock.set_read_timeout(Some(Duration::from_secs(8)))?;
     write_message(sock, peer, STREAM, json!({"up": {"quality": quality, "video": 1, "audio": 1, "IDRreq": 1}}), 0)?;
     let (mut sound, mut told, mut last, mut turned) = (None, false, None, Instant::now());
+    let mut sorter = crate::mp4::Sorter::default();
     while !stop.load(Ordering::Relaxed) {
         // The camera sends sound and pictures many times a second, so this comes round often enough.
         if turned.elapsed() >= TURN {
@@ -416,9 +416,6 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
                         write_message(sock, peer, NETCHECK as u32, json!({"flag": 2, "tms1": sent, "decode_tms": 0}), 0)?;
                     }
                     Some(MEDIA_INFO) => {
-                        if number(&m["params"]["vattr"]["codec"]) != Some(H264) {
-                            return Err(other("The camera sends H.265 video here. Choose H.264 in the camera's own settings."));
-                        }
                         let a = &m["params"]["aattr"];
                         let codec = number(&a["codec"]);
                         sound = sound_format(codec, number(&a["samplerate"]), number(&a["chns"]));
@@ -448,10 +445,9 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
         if media.kind != KEY_PICTURE && last.is_none_or(|n: u32| n.wrapping_add(1) != media.sequence) { last = None; continue }
         last = Some(media.sequence);
         let parts = nals(&media.data);
-        let find = |kind: u8| parts.iter().find(|n| n[0] & 31 == kind);
-        if let (Some(sps), Some(pps)) = (find(7), find(8)) { sink.params(sps, pps) }
-        let picture: Vec<Vec<u8>> = parts.iter().filter(|n| matches!(n[0] & 31, 1..=5)).map(|n| n.to_vec()).collect();
-        if !picture.is_empty() { sink.picture(&picture, media.stamp.wrapping_mul(90) as u32, media.kind == KEY_PICTURE) }
+        let sorted = sorter.sort(&parts);
+        if let Some(p) = sorted.params { sink.params(p) }
+        if !sorted.picture.is_empty() { sink.picture(&sorted.picture, media.stamp.wrapping_mul(90) as u32, media.kind == KEY_PICTURE) }
     }
     Ok(())
 }
@@ -487,7 +483,7 @@ pub fn beside(host: &str) -> Option<Res<Line>> {
 pub fn sample(way: crate::cloud::Way, limit: Duration) -> Res<(u32, u32, bool)> {
     struct One { size: Option<(u32, u32)>, sound: bool, stop: Arc<AtomicBool> }
     impl Sink for One {
-        fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps) }
+        fn params(&mut self, p: crate::mp4::Params) { self.size = Some((p.width, p.height)) }
         fn picture(&mut self, _: &[Vec<u8>], _: u32, key: bool) { if key && self.size.is_some() { self.stop.store(true, Ordering::Relaxed) } }
         fn audio(&mut self, _: &Audio, _: &[u8]) {}
         fn ready(&mut self, audio: Option<&Audio>, _: &str) { self.sound = audio.is_some() }
@@ -661,7 +657,7 @@ mod tests {
         for quality in [2, 1] {
             struct Look { size: Option<(u32, u32)>, sound: Option<Audio>, heard: usize, seen: usize }
             impl Sink for Look {
-                fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps) }
+                fn params(&mut self, p: crate::mp4::Params) { self.size = Some((p.width, p.height)) }
                 fn picture(&mut self, _: &[Vec<u8>], _: u32, _: bool) { self.seen += 1 }
                 fn audio(&mut self, _: &Audio, _: &[u8]) { self.heard += 1 }
                 fn ready(&mut self, a: Option<&Audio>, _: &str) { self.sound = a.cloned() }

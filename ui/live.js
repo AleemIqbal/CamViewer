@@ -1,4 +1,8 @@
-// Live video: the camera's own H.264 pictures, played by the browser's video player.
+// Live video: the camera's own H.264 or H.265 pictures, played by the browser's video player.
+function videoHelp(type) {
+  if (!type.includes("hvc1")) return "This device cannot play the camera's video format.";
+  return "The camera sends H.265 video, which this device cannot play yet. "+(/Windows/.test(navigator.userAgent) ? "Install “HEVC Video Extensions” from the Microsoft Store, then restart CamViewer." : /Android/.test(navigator.userAgent) ? "Update Android System WebView in the Play Store. Some phones have no H.265 support." : "Try another browser.");
+}
 (() => {
 let attempt = 0;
 async function connect() {
@@ -12,7 +16,7 @@ async function connect() {
     const response = await fetch("/api/live",{signal:control.signal});
     if (!response.ok) throw Error("No video yet");
     const type = 'video/mp4; codecs="'+response.headers.get("X-Codec")+'"';
-    if (!window.MediaSource?.isTypeSupported(type)) { videoProblem = "This device cannot play the camera's video format."; throw Error(videoProblem); }
+    if (!window.MediaSource?.isTypeSupported(type)) { videoProblem = videoHelp(type); throw Error(videoProblem); }
     source = new MediaSource();
     address = img.src = URL.createObjectURL(source);
     await new Promise(done => source.addEventListener("sourceopen",done,{once:true}));

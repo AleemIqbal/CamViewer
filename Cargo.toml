@@ -1,6 +1,6 @@
 [package]
 name = "camviewer"
-version = "1.7.0"
+version = "1.7.5"
 edition = "2021"
 description = "Private viewer for V380 and ONVIF cameras"
 

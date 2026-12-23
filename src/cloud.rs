@@ -25,6 +25,7 @@ const FINE: i64 = 1000;
 /// The camera has a new public key since the list was read.
 const KEY_CHANGED: i64 = 1103;
 const NO_CAMERAS: i64 = 10007;
+const NOBODY: &str = "There are no cameras on that V380 account. Add your camera to it in the V380 app first.";
 const TURNED_DOWN: &str = "V380 did not accept that account and password";
 /// The access token no longer counts: on the connection servers, and on the account server.
 const ENDED: i64 = 1009;
@@ -376,7 +377,13 @@ impl Cloud {
             let code = reply["error_code"].as_i64().filter(|c| *c != 0).or(reply["result"].as_i64()).unwrap_or(-1);
             return Err(bad(format!("{TURNED_DOWN} (code {code}).")));
         };
-        let (devices, listed) = self.cameras(token)?;
+        let (devices, listed) = self.cameras(token).or_else(|e| {
+            // V380 now and then leaves the list empty for an account that has cameras. Signing in to the same account again loses none.
+            let s = self.state();
+            let same = login(&s.saved).is_some_and(|(before, _)| before == user) && s.saved["token"].is_string();
+            let had: Vec<Value> = s.saved["devices"].as_array().into_iter().flatten().filter(|d| d["shared"] != true).cloned().collect();
+            if e.text == NOBODY && same && !had.is_empty() { Ok((had, s.saved["user"].clone())) } else { Err(e) }
+        })?;
         let number = if listed.is_null() { reply["data"]["user_id"].clone() } else { listed };
         let login = if keep { crate::vault::seal(&serde_json::to_vec(&json!([user, password])).unwrap()).map(|d| b64(&d)) } else { None };
         let usable: Vec<u64> = devices.iter().filter_map(|d| d["id"].as_u64()).collect();
@@ -400,7 +407,32 @@ impl Cloud {
         let reply = post(&self.servers.account, "/device/list", &json!({"accesstoken": token, "from_app": "V380Pro", "get_sub_server": 20,
             "language": "en", "registrationid": "", "sign": sign, "timestamp": stamp, "type": "all", "ver": 1008}).to_string(), None)?;
         let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
-        let none = || bad("There are no cameras on that V380 account. Add your camera to it in the V380 app first.");
+        let none = || bad(NOBODY);
+        let region = |v: &Value| {
+            let r = v.as_str().unwrap_or("").trim().to_string();
+            let sound = r.contains('.') && r.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) && r.parse().map_or(true, |a| self.servers.anywhere || outside(a));
+            if sound { r } else { String::new() }
+        };
+        // Only kept sealed by the system, like the V380 login.
+        let sealed = |user: &str, password: &str| crate::vault::seal(&serde_json::to_vec(&json!([user, password])).unwrap()).map(|d| b64(&d));
+        // Cameras that other people share with this account. Their login comes in another form.
+        let shared: Vec<Value> = reply["data_share"].as_array().into_iter().flatten().filter_map(|d| {
+            let id = number(&d["device_id"]).filter(|id| *id > 0 && *id <= u32::MAX as u64)?;
+            let inside: Value = d["str"].as_str().and_then(unb64).and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or(Value::Null);
+            let name: String = [&d["nickname"], &inside["nickname"]].iter().filter_map(|n| n.as_str()).find(|n| !n.trim().is_empty())
+                .unwrap_or("Camera").chars().filter(|c| !c.is_control()).take(40).collect();
+            let key = inside["public_key"].as_str().filter(|k| unb64(k).is_some_and(|k| k.len() == 32));
+            let mut out = json!({"id": id, "name": name, "model": inside["model"].as_str().unwrap_or(""), "key": key, "shared": true});
+            if ["public_key", "permission", "model"].iter().any(|k| inside.get(k).is_none()) {
+                out["key"] = Value::Null;
+                out["old"] = json!(true);
+                out["region"] = json!(region(&d["sub_server"]));
+                out["entry"] = json!(sealed(inside["username"].as_str().unwrap_or("admin"), inside["password"].as_str().unwrap_or("")));
+            }
+            if number(&d["pver"]).unwrap_or(0) >= NEWEST { out["newest"] = json!(true) }
+            Some(out)
+        }).collect();
+        let add = |own: &mut Vec<Value>, more: Vec<Value>| for d in more { if !own.iter().any(|o| o["id"] == d["id"]) { own.push(d) } };
         if reply["result"] == NO_CAMERAS {
             // At times V380 answers this and still names the account's cameras by number. Keep what is known of those.
             let named: Vec<u64> = reply["data_bind"].as_array().into_iter().flatten().filter_map(number).filter(|id| *id > 0 && *id <= u32::MAX as u64).collect();
@@ -408,17 +440,20 @@ impl Cloud {
                 let s = self.state();
                 (s.saved["devices"].as_array().cloned().unwrap_or_default(), s.saved["token"] == token)
             };
-            // A new sign-in may be another account's.
-            devices.retain(|d| same || d["id"].as_u64().is_some_and(|id| named.contains(&id)));
+            // A new sign-in may be another account's. Cameras of other people are listed each time, for as long as they are shared.
+            devices.retain(|d| d["shared"] != true && (same || d["id"].as_u64().is_some_and(|id| named.contains(&id))));
+            let nothing = named.is_empty() && shared.is_empty();
             for id in named { if !devices.iter().any(|d| d["id"] == id) { devices.push(json!({"id": id, "name": "Camera", "model": "", "key": null})) } }
-            return if devices.is_empty() || reply["data_bind"].as_array().is_none_or(|n| n.is_empty()) { Err(none()) } else { Ok((devices, Value::Null)) };
+            add(&mut devices, shared);
+            return if nothing { Err(none()) } else { Ok((devices, json!(number(&reply["user_id"])))) };
         }
         if reply["result"] == ENDED_LIST || reply["error_code"] == ENDED_LIST { return Err(bad(ENDED_TEXT)) }
-        let list = reply["data"].as_array().ok_or_else(|| match reply["error_code"].as_i64().filter(|c| *c != 0).or(reply["result"].as_i64()) {
+        let nobody = vec![];
+        let list = reply["data"].as_array().or((!shared.is_empty()).then_some(&nobody)).ok_or_else(|| match reply["error_code"].as_i64().filter(|c| *c != 0).or(reply["result"].as_i64()) {
             Some(code) => other(format!("V380 did not give the camera list (code {code}).")),
             None => unclear(),
         })?;
-        let devices: Vec<Value> = list.iter().filter_map(|d| {
+        let mut devices: Vec<Value> = list.iter().filter_map(|d| {
             let id = number(&d["device_id"]).filter(|id| *id > 0 && *id <= u32::MAX as u64)?;
             let name: String = ["nickname", "device_name"].iter().filter_map(|k| d[*k].as_str()).find(|n| !n.trim().is_empty())
                 .unwrap_or("Camera").chars().filter(|c| !c.is_control()).take(40).collect();
@@ -428,14 +463,16 @@ impl Cloud {
                 out["old"] = json!(true);
                 let text = |k: &str| d[k].as_str().map(str::to_string).or_else(|| d[k].as_u64().map(|n| n.to_string())).unwrap_or_default();
                 let user = Some(text("device_account")).filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "admin".into());
-                // Only kept sealed by the system, like the V380 login.
+                // Some cameras are at relays of their own region. This server knows those.
+                out["region"] = json!(region(&d["sub_server"]));
                 out["entry"] = json!(crate::old::listed_password(&text("device_password"), &text("rand_key"), number(&d["ver"]).unwrap_or(0))
-                    .and_then(|p| crate::vault::seal(&serde_json::to_vec(&json!([user, p])).unwrap())).map(|d| b64(&d)));
+                    .and_then(|p| sealed(&user, &p)));
             }
             // V380's app calls these over a message service first, and like this when that fails.
             if number(&d["pver"]).unwrap_or(0) >= NEWEST { out["newest"] = json!(true) }
             Some(out)
         }).collect();
+        add(&mut devices, shared);
         if devices.is_empty() { return Err(none()) }
         Ok((devices, json!(number(&reply["user_id"]))))
     }
@@ -484,31 +521,60 @@ impl Cloud {
         result
     }
     /// Video of the camera in use.
-    pub fn watch(&self) -> Res<Way> {
+    pub fn watch(&self) -> Res<Way> { self.watch_by(true) }
+    /// The same. `home`: an older camera that V380 does not reach may be looked for on this network.
+    pub fn watch_by(&self, home: bool) -> Res<Way> {
         let Some(id) = self.device().filter(|id| self.old(*id)) else { return self.line(LIVE).map(Way::New) };
         if let Some((at, e)) = &self.state().failed { if at.elapsed() < PAUSE { return Err(e.clone()) } }
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.reach_old(id);
+        let result = self.reach_old(id, home);
         self.state().failed = result.as_ref().err().map(|e| (Instant::now(), Fail::new(Kind::Unavailable, e.text.clone())));
         result.map(Way::Old)
     }
     /// Video of any camera on the account, next to the one in view. The grid uses it.
     pub fn watch_to(&self, device: u64) -> Res<Way> {
-        if self.old(device) { self.reach_old(device).map(Way::Old) } else { self.line_to(device).map(Way::New) }
+        if self.old(device) { self.reach_old(device, true).map(Way::Old) } else { self.line_to(device).map(Way::New) }
     }
-    fn reach_old(&self, id: u64) -> Res<crate::old::Line> {
-        let try_with = |who: &crate::old::Account| crate::old::away(&self.servers.old, who, &|host| self.allowed(host));
+    /// Further relays that may have an older camera: those of its region, and those V380's other lookup names.
+    fn more_relays(&self, id: u64) -> Vec<String> {
+        let region = || self.state().saved["devices"].as_array()?.iter().find(|d| d["id"].as_u64() == Some(id))?["region"].as_str().map(str::to_string);
+        // Lists read by earlier versions do not have it.
+        if region().is_none() { let _ = self.refresh(); }
+        let mut out = match region().filter(|r| !r.is_empty()) {
+            Some(r) => crate::old::relays(&crate::old::Servers { dispatch: vec![r], ..self.servers.old.clone() }, id as u32, &|host| self.allowed(host)).unwrap_or_default(),
+            None => vec![],
+        };
+        out.extend(self.streams(id, 10001).unwrap_or_default().iter().filter_map(|s| s["ip"].as_str()).filter(|a| self.allowed(a)).map(str::to_string));
+        out
+    }
+    fn reach_old(&self, id: u64, home: bool) -> Res<crate::old::Line> {
+        let try_with = |who: &crate::old::Account| crate::old::away(&self.servers.old, who, &|host| self.allowed(host), &|| self.more_relays(id)).map(|line| if home { line.or_home(self.servers.old.plain_port) } else { line }).or_else(|e| {
+            if !home || e.kind == Kind::Login { return Err(e) }
+            match crate::old::nearby(who, self.servers.old.plain_port) {
+                Some(Ok(line)) => Ok(line),
+                Some(Err(here)) if here.kind == Kind::Login => Err(here),
+                _ => Err(e),
+            }
+        });
+        // What the user typed in for this very camera comes first. V380's list can have an outdated password, or none.
         let had = self.entry(id);
+        if let Some(typed) = crate::old::known(id as u32).filter(|t| Some(t) != had.as_ref()) {
+            match try_with(&typed) { Err(e) if e.kind == Kind::Login && had.is_some() => {} result => return result }
+        }
         match had.as_ref().map(try_with) {
             Some(Err(e)) if e.kind == Kind::Login => {
                 // The password may have been changed since the list was read. A second try with the same one could lock the camera.
-                self.refresh()?;
+                // When that fails, what the camera said is still the reason to show.
+                if self.refresh().is_err() { return Err(e) }
                 match self.entry(id).filter(|new| Some(new) != had.as_ref()) { Some(new) => try_with(&new), None => Err(e) }
             }
             Some(result) => result,
             None => {
-                self.refresh()?;
-                let who = self.entry(id).ok_or_else(|| other("V380 did not hand out this camera's password. Open the camera once in the V380 app, then sign in here again."))?;
+                let read = self.refresh();
+                let Some(who) = self.entry(id) else {
+                    if let Err(e) = read { if e.text != NOBODY { return Err(e) } }
+                    return Err(other(format!("V380 did not hand out this camera's password. Open Connection settings and enter V380 number {id} with the camera's username and password.")))
+                };
                 try_with(&who)
             }
         }
@@ -604,16 +670,20 @@ impl Cloud {
         if !key.was_contributory() { return Err(other("V380 listed a key for this camera that is not safe to use.")) }
         Ok(Some((*key.as_bytes(), sid as u8)))
     }
+    /// V380's answer to which servers have this camera. `platform`: 10001 for the first cameras, 20001 for the others.
+    fn streams(&self, device: u64, platform: u32) -> Res<Vec<Value>> {
+        let stamp = now();
+        let sign = hex(&sha1::Sha1::digest(format!("dev_id={device}&platform={platform}&timestamp={stamp}hsdata2022")));
+        let mut reply = post(&self.servers.dispatch, "/api/v1/get_stream_server",
+            &json!({"dev_id": device, "platform": platform, "timestamp": stamp, "sign": sign}).to_string(), None)?;
+        Ok(match reply["data"].take() { Value::Array(all) => all, _ => vec![] })
+    }
     /// The servers that look after this camera: address, call port, relay port.
     fn dispatch(&self, device: u64) -> Res<Vec<(String, u16, u16)>> {
         let mut out = vec![];
         for platform in [20001, 10001] {
-            let stamp = now();
-            let sign = hex(&sha1::Sha1::digest(format!("dev_id={device}&platform={platform}&timestamp={stamp}hsdata2022")));
-            let reply = post(&self.servers.dispatch, "/api/v1/get_stream_server",
-                &json!({"dev_id": device, "platform": platform, "timestamp": stamp, "sign": sign}).to_string(), None)?;
             let port = |v: &Value| v.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
-            for s in reply["data"].as_array().into_iter().flatten() {
+            for s in self.streams(device, platform)? {
                 let place = s["ip"].as_str().filter(|a| self.servers.anywhere || a.parse().is_ok_and(outside));
                 if let (Some(host), Some(call), Some(relay)) = (place, port(&s["tp"]["call_port"]), port(&s["tp"]["trans_port"])) {
                     out.push((host.to_string(), call, relay));
@@ -695,7 +765,7 @@ mod tests {
     const SPS: [u8; 24] = [0x27,0x4d,0xe0,0x28,0x8d,0x68,0x05,0x00,0x7e,0x9d,0x24,0x7e,0x68,0xc9,0x2c,0x81,0x3d,0xb6,0x93,0x0e,0x68,0xe8,0x4e,0xc8];
 
     #[derive(Default)]
-    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, unlisted: bool, newer: bool, old: crate::old::tests::Shared, listed: Option<String> }
+    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, none: bool, shared: bool, unlisted: bool, newer: bool, old: crate::old::tests::Shared, listed: Option<String> }
     type Shared = Arc<Mutex<World>>;
 
     fn world() -> (u16, Shared) {
@@ -775,11 +845,15 @@ mod tests {
             "/device/list" | "/disk/host-list" | "/disk/get-host-list" if w.ended => json!({"result": 401, "error_code": 401}),
             "/disk/host-list" => json!({"result": 0, "data": {"list": format!("127.0.0.1:{port}")}}),
             "/disk/get-host-list" => { assert_eq!(q["bucketindex"], 20); json!({"result": 0, "data": {"download": format!("127.0.0.1:{port}")}}) }
+            "/device/list" if w.none => json!({"result": 10007, "error_code": 10007}),
+            "/device/list" if w.shared => json!({"result": 10007, "error_code": 10007, "user_id": 42, "data_share": [
+                {"device_id": 5, "nickname": "Lent", "share_id": 9, "sub_server": "", "str": b64(br#"{"username":"keeper","password":"gate-key-1"}"#)},
+                {"device_id": DEVICE, "nickname": "", "share_id": 8, "str": b64(json!({"nickname": "Yard", "public_key": b64(camera.as_bytes()), "permission": 1, "model": "HsAKDocC"}).to_string().as_bytes())}]}),
             "/device/list" if w.unlisted => json!({"result": 10007, "error_code": 10007, "data_bind": [DEVICE]}),
             "/device/list" => { assert!(q["accesstoken"].as_str().unwrap().starts_with(TOKEN)); json!({"result": 0, "user_id": 42, "data": [
                 if w.newer { json!({"device_id": DEVICE, "nickname": "Yard", "type": 2, "pver": 3, "public_key": ""}) }
                 else { json!({"device_id": DEVICE, "nickname": "Yard", "model": "HsAKDocC", "pver": 0, "public_key": b64(camera.as_bytes())}) },
-                {"device_id": 5, "nickname": "First", "type": 1, "public_key": "", "device_account": "keeper", "device_password": w.listed.clone().unwrap_or_else(|| b64(b"gate-key-1")), "ver": 1, "rand_key": ""}]}) }
+                {"device_id": 5, "nickname": "First", "type": 1, "public_key": "", "device_account": "keeper", "device_password": w.listed.clone().unwrap_or_else(|| b64(b"gate-key-1")), "ver": 1, "rand_key": "", "sub_server": "127.0.0.1"}]}) }
             "/device/renew-public-key" if w.moved => json!({"result": -1, "error_code": 10008}),
             "/device/renew-public-key" => {
                 assert_eq!((&q["accesstoken"], &q["deviceid"]), (&json!(token_after(w.logins)), &json!(DEVICE)));
@@ -956,7 +1030,7 @@ mod tests {
         // Video, sound and turning.
         struct Seen { pictures: Vec<(usize, u32, bool)>, sound: usize, size: (u32, u32), stop: AtomicBool }
         impl Sink for Seen {
-            fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps).unwrap() }
+            fn params(&mut self, p: crate::mp4::Params) { self.size = (p.width, p.height) }
             fn picture(&mut self, n: &[Vec<u8>], time: u32, key: bool) { assert_eq!(n.len(), 1); self.pictures.push((n[0].len(), time, key)) }
             fn audio(&mut self, _: &Audio, d: &[u8]) { assert!(d.len() == 90 && d.iter().all(|b| *b == d[0])); self.sound += 1; }
             fn ready(&mut self, a: Option<&Audio>, _: &str) { assert_eq!(a, Some(&Audio::Aac { rate: 16000, channels: 1 })) }
@@ -1039,12 +1113,64 @@ mod tests {
         assert!(cloud.watch().err().unwrap().text.contains("did not accept the password"));
         assert!(cloud.watch().is_err());
         assert_eq!(old.lock().unwrap().logins, before + 3);
+        // The list cannot be read again: the camera's own answer is still what the user gets to see.
+        cloud.reset();
+        world.lock().unwrap().none = true;
+        assert!(cloud.watch().err().unwrap().text.contains("did not accept the password"));
+        // What the user typed in for this camera gets in, whatever V380 has.
+        cloud.reset();
+        crate::old::know("127.0.0.1", Some(crate::old::Account { device: 5, user: "keeper".into(), password: "gate-key-3".into() }));
+        assert!(cloud.watch().is_ok());
+        crate::old::know("127.0.0.1", None);
+        world.lock().unwrap().none = false;
+        old.lock().unwrap().password = "gate-key-2".into();
+        // V380 does not see the camera, but it is on this network. The test of V380's route does not hide that.
+        cloud.reset();
+        old.lock().unwrap().offline = true;
+        assert!(cloud.watch_by(false).err().unwrap().text.contains("offline"));
+        cloud.reset();
+        crate::old::know("127.0.0.1", cloud.entry_of("main"));
+        assert!(cloud.watch().is_ok());
+        crate::old::know("127.0.0.1", None);
+        cloud.reset();
+        assert!(cloud.watch().is_err());
+        // The list says where else to ask.
+        assert_eq!(cloud.more_relays(5), ["127.0.0.1"; 2], "one from the region's server, one from the other lookup");
+        assert!(cloud.state().saved["devices"].to_string().contains("\"region\":\"127.0.0.1\""));
+        old.lock().unwrap().offline = false;
+        let before = old.lock().unwrap().logins - 3;
         // Relays at addresses in this network are not called.
         let mut strict = Servers::pretend(port);
         strict.anywhere = false;
         let careful = Cloud::load(&dir, strict);
         careful.use_camera("main");
         assert!(careful.ready() && careful.watch().is_err() && old.lock().unwrap().logins == before + 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn shared_cameras() {
+        let (port, world) = world();
+        let dir = folder();
+        let cloud = Cloud::load(&dir, Servers::pretend(port));
+        cloud.use_camera("main");
+        world.lock().unwrap().shared = true;
+        cloud.sign_in("me@example.org", "right", true).unwrap();
+        let list = cloud.status()["devices"].clone();
+        assert_eq!((&list[0]["name"], &list[0]["old"], &list[1]["name"], &list[1]["old"]), (&json!("Lent"), &json!(true), &json!("Yard"), &json!(false)));
+        assert!(cloud.watch_to(5).is_ok() && cloud.watch_to(DEVICE).is_ok());
+        assert_eq!(cloud.user().unwrap(), 42);
+        // No longer shared: gone.
+        (world.lock().unwrap().shared, world.lock().unwrap().unlisted) = (false, true);
+        cloud.refresh().unwrap();
+        assert!(!cloud.reachable().iter().any(|c| c.0 == 5));
+        // V380 ends the sign-in and then names no cameras. The account's own ones stay.
+        world.lock().unwrap().unlisted = false;
+        cloud.refresh().unwrap();
+        assert_eq!(cloud.reachable().len(), 2);
+        world.lock().unwrap().none = true;
+        cloud.sign_in("me@example.org", "right", true).unwrap();
+        assert_eq!(cloud.reachable().len(), 2);
+        assert!(cloud.refresh().is_err_and(|e| e.text == NOBODY));
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Pretend servers in front of the real camera on this network, to look at the app itself:
@@ -1093,7 +1219,7 @@ mod tests {
         #[derive(Default)]
         struct Count { pictures: u32, whole: u32, sound: u32, size: Option<(u32, u32)>, first: Option<f64>, last: f64, start: Option<Instant> }
         impl Sink for Count {
-            fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps) }
+            fn params(&mut self, p: crate::mp4::Params) { self.size = Some((p.width, p.height)) }
             fn picture(&mut self, _: &[Vec<u8>], _: u32, key: bool) {
                 self.last = self.start.unwrap().elapsed().as_secs_f64();
                 self.first.get_or_insert(self.last);

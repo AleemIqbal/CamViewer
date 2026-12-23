@@ -111,6 +111,10 @@ fn call(own: &[Ipv4Addr], limit: Duration) -> Vec<(Ipv4Addr, u64)> {
     }
     out
 }
+/// Where on this network the camera with this V380 number is.
+pub fn find(number: u64) -> Option<String> {
+    call(&own_addresses(), Duration::from_millis(1500)).into_iter().find(|(_, n)| *n == number).map(|(ip, _)| ip.to_string())
+}
 /// The camera's number in an answer to V380's search.
 fn answer(data: &[u8]) -> Option<u64> {
     let text = String::from_utf8_lossy(data);

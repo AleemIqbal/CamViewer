@@ -268,14 +268,13 @@ struct Feed<'a> {
     count: u32, since: Instant, decoder: Option<crate::audio::Decoder>,
 }
 impl Sink for Feed<'_> {
-    fn params(&mut self, sps: &[u8], pps: &[u8]) {
+    fn params(&mut self, p: Params) {
         let mut s = self.live.state();
-        if s.params.as_ref().is_some_and(|p| p.sps == sps && p.pps == pps) { return }
-        let Some((width, height)) = mp4::size(sps) else { return };
+        if s.params.as_deref() == Some(&p) { return }
         // A new picture size needs a new video: close the recording and restart viewers.
         let changed = s.params.is_some();
         if changed { forget(&mut s) }
-        s.params = Some(Arc::new(Params { sps: sps.into(), pps: pps.into(), width, height }));
+        s.params = Some(Arc::new(p));
         drop(s);
         if changed { self.held = None; self.live.stop_recording(); }
     }
@@ -331,9 +330,7 @@ impl Sink for Feed<'_> {
 pub fn still(address: Url, folder: &Path, limit: Duration) -> Res<PathBuf> {
     struct One { params: Option<Params>, found: SyncSender<(Params, Vec<u8>)>, stop: Arc<AtomicBool> }
     impl Sink for One {
-        fn params(&mut self, sps: &[u8], pps: &[u8]) {
-            if let Some((width, height)) = mp4::size(sps) { self.params = Some(Params { sps: sps.into(), pps: pps.into(), width, height }) }
-        }
+        fn params(&mut self, p: Params) { self.params = Some(p) }
         fn picture(&mut self, nals: &[Vec<u8>], _: u32, key: bool) {
             let Some(params) = self.params.clone().filter(|_| key && !self.stop.load(Ordering::Relaxed)) else { return };
             let data = nals.iter().flat_map(|n| (n.len() as u32).to_be_bytes().into_iter().chain(n.iter().copied())).collect();

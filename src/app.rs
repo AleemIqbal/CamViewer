@@ -887,7 +887,7 @@ impl App {
     fn v380_test(&self) -> Res<Value> {
         self.cloud.reset();
         let start = Instant::now();
-        let (width, height, sound) = crate::v380::sample(self.cloud.watch()?, Duration::from_secs(25))?;
+        let (width, height, sound) = crate::v380::sample(self.cloud.watch_by(false)?, Duration::from_secs(25))?;
         Ok(json!({"ok": true, "width": width, "height": height, "sound": sound, "seconds": (start.elapsed().as_secs_f64() * 10.).round() / 10.}))
     }
 

@@ -49,7 +49,7 @@ pub fn shrink(luma: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8
 /// The decoder wants start codes instead of lengths, and the parameters before each full picture.
 pub fn annexb(params: &Params, frame: &Frame) -> Vec<u8> {
     let mut out = Vec::with_capacity(frame.data.len() + 64);
-    if frame.key { for p in [&params.sps, &params.pps] { out.extend([0, 0, 0, 1]); out.extend(p) } }
+    if frame.key { for p in params.sets() { out.extend([0, 0, 0, 1]); out.extend(p) } }
     let mut rest = &frame.data[..];
     while rest.len() > 4 {
         let n = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
@@ -88,7 +88,7 @@ impl Motion {
     pub fn ignore(&self, seconds: u64) { *self.quiet.lock().unwrap() = Instant::now() + Duration::from_secs(seconds) }
 
     fn watch(&self, live: &Live, params: Arc<Params>, epoch: u64) -> Result<(), String> {
-        let mut decoder = crate::decode::Decoder::new(params.width, params.height)?;
+        let mut decoder = crate::decode::Decoder::new(params.width, params.height, params.is_h265())?;
         let (mut watcher, mut clip, mut seq): (Watcher, Option<Clip>, _) = Default::default();
         let mut sampled = Instant::now();
         while self.on() {

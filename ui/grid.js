@@ -57,7 +57,7 @@ function tile(camera) {
     format(codec) {
       drop();
       const type = 'video/mp4; codecs="'+codec+'"';
-      if (!window.MediaSource?.isTypeSupported(type)) return say("This device cannot play this camera’s video");
+      if (!window.MediaSource?.isTypeSupported(type)) return say(type.includes("hvc1") ? "This device cannot play H.265 video" : "This device cannot play this camera’s video");
       const mine = source = new MediaSource();
       address = video.src = URL.createObjectURL(source);
       source.addEventListener("sourceopen",() => {
