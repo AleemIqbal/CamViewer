@@ -62,6 +62,8 @@ pub fn connect(host: &str, port: u16, seconds: u64) -> std::io::Result<TcpStream
 pub fn near(host: &str, port: u16, home: bool) -> bool {
     if home { connect(host, port, 3).is_ok() } else { nearby(host, port, 3).is_ok() }
 }
+/// A quick look, on this network only.
+pub fn here(host: &str, port: u16) -> bool { nearby(host, port, 1).is_ok() }
 /// Why the camera could not be reached.
 pub fn reason(usual: &str) -> String {
     LINK.get().map(|l| l.state().trouble.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| usual.into())

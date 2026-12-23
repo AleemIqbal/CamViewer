@@ -23,6 +23,10 @@ The V380 route (`src/cloud.rs`) is off until you sign in to V380 in the app. Wit
 
 Cloud videos (`src/replay.rs`, Playback, V380 cloud) lists and plays what the cameras saved on V380's cloud. V380 serves these over plain HTTP, so the access token and the videos can be read on the way. The last 40 watched are kept in `cloud-videos/`; Save to this device copies one into `recordings/`.
 
+Finding cameras (`src/scan.rs`) asks over ONVIF and V380's own search call, and looks at ports 8089, 554, 8899 and 8800 on each private /24 network this device is on. When a camera's RTSP service is off, the picture and sound come over V380's local service on port 8089 (`v380::beside`), with the LAN password. Cameras that only offer port 8800 (V380's first protocol) are listed but not supported.
+
+V380's servers reach every camera of platform type 2 and up. Its own app does the same for `pver` below 5, and uses it as the second choice from 5 on, where a message service comes first. A key missing from the camera list is asked for with `renew-public-key`.
+
 Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Only the camera in view records motion clips.
 
 The Windows app stays next to the clock after its window closes, and starts with Windows (`--background`, `src/startup.rs`). Both can be turned off in Settings, App, and are kept as `keep_running` and `start_with_windows` in `config.json`. The Android app lock (`MainActivity.java`) lets the phone check the fingerprint, face or screen lock; CamViewer stores no PIN.

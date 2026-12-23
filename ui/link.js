@@ -127,7 +127,7 @@ function drawV380() {
   power.setAttribute("aria-label","Use V380’s servers when nothing else works");
   power.onchange = () => run(power,async () => { try { await send("on",{on:power.checked})(); } finally { drawV380(); } });
   const pick = make("select",{},make("option",{value:"",textContent:"Not set"}),...v380.devices.map(d =>
-    make("option",{value:d.id,disabled:!d.usable,textContent:d.name+" ("+d.id+")"+(d.usable ? "" : ", not supported")})));
+    make("option",{value:d.id,disabled:!d.usable,textContent:d.name+" ("+d.id+")"+(d.usable ? "" : ", older model")})));
   pick.value = v380.chosen || "";
   pick.setAttribute("aria-label","V380 camera");
   pick.onchange = () => run(pick,async () => { try { await send("choose",{id:+pick.value || null})(); document.dispatchEvent(new Event("v380")); } finally { drawV380(); } });
@@ -150,6 +150,7 @@ function drawV380() {
       : line("Email and password","Not saved. V380 will ask again when it ends the session.",add),
     line("Use when nothing else works",v380.active ? "In use now" : "With Local Network selected, V380 steps in if the camera can’t be reached",power),
     line("Same camera on V380","The V380 camera that stands in for the one saved here",pick),
+    ...v380.devices.some(d => !d.usable) ? [note("Older models cannot come through V380 here. If yours has RTSP or ONVIF, add it with its IP address on your home Wi-Fi.")] : [],
     line("Test this route","",test),result,
     line("Cloud videos","Watch what your cameras saved on V380’s cloud",button("Open",() => { cloud.close(); window.showCloud(); })));
 }

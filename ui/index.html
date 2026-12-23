@@ -168,7 +168,7 @@ input::placeholder{color:#7f8985}
 .setRow+.setRow{border-top:1px solid var(--line)}
 .rowText{min-width:0;flex:1 1 auto}.rowText b{display:block;font-weight:600}
 .rowText small{display:block;line-height:1.35}
-.setRow>button,.setRow>select{flex:none}
+.setRow>button,.setRow>select{flex:none}.setRow>select{max-width:55%;text-overflow:ellipsis}
 .seg{display:flex;flex:none;padding:3px;border-radius:9px;background:var(--bg);border:1px solid var(--line)}
 .seg button{min-height:32px;padding:0 11px;border:0;border-radius:6px;background:none;color:var(--muted);font-size:13px}
 .seg button[aria-pressed=true],.seg button[aria-pressed=true]:hover:enabled{background:var(--text);color:#111514}
@@ -717,7 +717,7 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
       <label>Username<input type="text" name="user" autocomplete="off"></label>
       <label>Password<input type="password" name="password" autocomplete="new-password"></label>
     </div>
-    <label>V380 LAN password (for Speak and Alarm) - leave blank if it matches the password above
+    <label>V380 LAN password (for Speak, Alarm and cameras without RTSP) - leave blank if it matches the password above
       <input type="password" name="lan_password" autocomplete="new-password"></label>
     <p class="note" style="margin:0">If you never set one, use the initial security password on the label on the camera.</p>
     <label>ONVIF port (for controls)<input type="number" name="onvif_port" placeholder="8899"></label>
@@ -1055,11 +1055,12 @@ $("#discoverBtn").onclick = async () => {
   const box = $("#found"); box.innerHTML = '<p class="note">Searching.</p>';
   try {
     const { cameras } = await api("/api/discover");
-    box.innerHTML = cameras.length ? "" : '<p class="note">No cameras answered. Type the IP from your router\'s device list instead.</p>';
+    box.innerHTML = cameras.length ? "" : '<p class="note">No cameras found. Check that this device is on the same Wi-Fi as the camera, not a guest network, and that any VPN is off. You can also type the IP from your router\'s device list.</p>';
     for (const c of cameras) {
       const b = document.createElement("button"); b.type = "button";
       const port = (c.xaddr.match(/:(\d+)\//) || [])[1];
-      b.textContent = c.ip + (port ? "  (port " + port + ")" : "");
+      b.textContent = c.ip + "  " + (c.kind === "v380" ? "V380 camera" + (c.number ? " " + c.number : "") : c.kind === "old" ? "Older V380 camera, not supported yet" : "Camera") + (port ? "  (port " + port + ")" : "");
+      b.disabled = c.kind === "old";
       b.onclick = () => { form.elements.ip.value = c.ip; if (port) form.elements.onvif_port.value = port; box.innerHTML = ""; };
       box.append(b);
     }

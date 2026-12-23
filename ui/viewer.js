@@ -335,7 +335,7 @@ async function cameras() {
       picture.className = "cover";
       if (cover) { picture.src = cover; picture.alt = ""; }
       text.textContent = camera.name;
-      small.textContent = v380 ? camera.ip+(camera.usable ? camera.active ? " · Viewing now" : "" : " · Not supported") : camera.active ? "Viewing now" : camera.ip || "Custom address";
+      small.textContent = v380 ? camera.ip+(camera.usable ? camera.active ? " · Viewing now" : "" : " · Older model, not available through V380") : camera.active ? "Viewing now" : camera.ip || "Custom address";
       if (v380) pick.disabled = !camera.usable;
       text.append(small);
       pick.append(picture,text);

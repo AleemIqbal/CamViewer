@@ -33,6 +33,9 @@ const ENDED_TEXT: &str = "V380 ended this sign-in, which happens when the accoun
 /// How long to leave V380's servers alone after they could not help, unless the user asks again.
 /// How long to wait before signing in by itself again. Two devices on one account would otherwise keep signing each other out.
 const SIGN_IN_PAUSE: Duration = Duration::from_secs(300);
+/// From here on, V380 reaches cameras as CamViewer does, by the numbers its own app uses.
+const NEW_PLATFORM: u64 = 2;
+const NEWEST: u64 = 5;
 const PAUSE: Duration = Duration::from_secs(60);
 const AGREEMENT_LIFE: Duration = Duration::from_secs(300);
 
@@ -72,6 +75,7 @@ pub fn open(dir: &Path) -> Arc<Cloud> { CLOUD.get_or_init(|| Arc::new(Cloud::loa
 /// The route, if the user turned it on for the camera in use.
 pub fn ready() -> Option<Arc<Cloud>> { CLOUD.get().filter(|c| c.ready()).cloned() }
 
+pub fn any() -> Option<Arc<Cloud>> { CLOUD.get().cloned() }
 /// Only V380's servers may be used, because the user picked them.
 pub fn forced() -> Option<Arc<Cloud>> { CLOUD.get().filter(|c| c.forced()).cloned() }
 
@@ -198,9 +202,9 @@ impl Cloud {
     /// Try again now, even just after a failure.
     pub fn reset(&self) { let mut s = self.state(); (s.failed, s.agreement, s.tried) = (None, None, None) }
     /// The V380 camera behind the one in use: its number and public key.
-    fn device(&self) -> Option<(u64, [u8; 32])> {
+    fn device(&self) -> Option<u64> {
         let id = { let s = self.state(); if self.forced() { &s.saved["viewing"] } else { &s.saved["chosen"][&s.camera] }.as_u64()? };
-        Some((id, self.key_of(id)?))
+        Self::usable(&self.state()).contains(&id).then_some(id)
     }
     fn key_of(&self, id: u64) -> Option<[u8; 32]> {
         let s = self.state();
@@ -217,8 +221,10 @@ impl Cloud {
     }
     pub fn signed_in(&self) -> bool { self.state().saved["token"].is_string() }
     fn usable(s: &State) -> Vec<u64> {
-        s.saved["devices"].as_array().into_iter().flatten().filter(|d| d["key"].is_string()).filter_map(|d| d["id"].as_u64()).collect()
+        s.saved["devices"].as_array().into_iter().flatten().filter(|d| Self::can_use(d)).filter_map(|d| d["id"].as_u64()).collect()
     }
+    /// Only the first cameras, which V380 reaches in another way, are out. A key that is missing is asked for when needed.
+    fn can_use(d: &Value) -> bool { d["key"].is_string() || d["old"] != true }
     /// The V380 camera to show when V380 is the picked server: number, name, and which of CamViewer's own cameras it is.
     pub fn viewing(&self) -> Option<(u64, String, Option<String>)> {
         let s = self.state();
@@ -269,7 +275,7 @@ impl Cloud {
     pub fn status(&self) -> Value {
         let s = self.state();
         let devices: Vec<Value> = s.saved["devices"].as_array().into_iter().flatten()
-            .map(|d| json!({"id": d["id"], "name": d["name"], "model": d["model"], "usable": d["key"].is_string()})).collect();
+            .map(|d| json!({"id": d["id"], "name": d["name"], "model": d["model"], "usable": Self::can_use(d)})).collect();
         json!({"signed_in": s.saved["token"].is_string(), "on": s.saved["on"] == true, "account": s.saved["account"],
             "devices": devices, "chosen": s.saved["chosen"].get(&s.camera), "active": self.active(),
             "remembered": s.saved["login"].is_string() && !s.turned_down,
@@ -351,7 +357,7 @@ impl Cloud {
         let (devices, listed) = self.cameras(token)?;
         let number = if listed.is_null() { reply["data"]["user_id"].clone() } else { listed };
         let login = if keep { crate::vault::seal(&serde_json::to_vec(&json!([user, password])).unwrap()).map(|d| b64(&d)) } else { None };
-        let usable: Vec<u64> = devices.iter().filter(|d| d["key"].is_string()).filter_map(|d| d["id"].as_u64()).collect();
+        let usable: Vec<u64> = devices.iter().filter(|d| Self::can_use(d)).filter_map(|d| d["id"].as_u64()).collect();
         self.change(|v, camera| {
             let known = |id: &Value| id.as_u64().is_some_and(|id| usable.contains(&id));
             let mut chosen = v["chosen"].as_object().cloned().unwrap_or_default();
@@ -394,10 +400,12 @@ impl Cloud {
             let id = number(&d["device_id"]).filter(|id| *id > 0 && *id <= u32::MAX as u64)?;
             let name: String = ["nickname", "device_name"].iter().filter_map(|k| d[*k].as_str()).find(|n| !n.trim().is_empty())
                 .unwrap_or("Camera").chars().filter(|c| !c.is_control()).take(40).collect();
-            // Newer cameras are called over V380's message service instead, which CamViewer does not speak.
-            let older = number(&d["pver"]).unwrap_or(0) == 0;
-            let key = d["public_key"].as_str().filter(|k| older && unb64(k).is_some_and(|k| k.len() == 32));
-            Some(json!({"id": id, "name": name, "model": d["model"].as_str().unwrap_or(""), "key": key}))
+            let key = d["public_key"].as_str().filter(|k| unb64(k).is_some_and(|k| k.len() == 32));
+            let mut out = json!({"id": id, "name": name, "model": d["model"].as_str().unwrap_or(""), "key": key});
+            if key.is_none() && number(&d["type"]).is_some_and(|t| t < NEW_PLATFORM) { out["old"] = json!(true) }
+            // V380's app calls these over a message service first, and like this when that fails.
+            if number(&d["pver"]).unwrap_or(0) >= NEWEST { out["newest"] = json!(true) }
+            Some(out)
         }).collect();
         if devices.is_empty() { return Err(none()) }
         Ok((devices, json!(number(&reply["user_id"]))))
@@ -413,8 +421,7 @@ impl Cloud {
         self.change(|v, _| v["on"] = json!(on))
     }
     pub fn choose(&self, device: Option<u64>) -> Res<()> {
-        let known = |s: &State, id| s.saved["devices"].as_array().is_some_and(|d| d.iter().any(|d| d["id"].as_u64() == Some(id) && d["key"].is_string()));
-        if device.is_some_and(|id| !known(&self.state(), id)) { return Err(bad("CamViewer cannot reach that camera through V380.")) }
+        if device.is_some_and(|id| !Self::usable(&self.state()).contains(&id)) { return Err(bad("CamViewer cannot reach that camera through V380.")) }
         self.change(|v, camera| {
             if !v["chosen"].is_object() { v["chosen"] = json!({}) }
             match device {
@@ -449,10 +456,9 @@ impl Cloud {
     /// Video of any camera on the account, next to the one in view. The grid uses it.
     pub fn line_to(&self, device: u64) -> Res<Line> {
         self.signed(|token| {
-            let camera = self.key_of(device).ok_or_else(|| bad("CamViewer cannot reach that camera through V380."))?;
-            let (key, sid) = self.agree(token, device, &camera)?;
+            let (key, sid) = self.agree(token, device)?;
             self.reach(token, device, LIVE, key, sid)
-        })
+        }).map_err(|e| self.explain(device, e))
     }
     /// The account's cameras that CamViewer can show: number, name, and which of its own cameras each one is.
     pub fn reachable(&self) -> Vec<(u64, String, Option<String>)> {
@@ -461,15 +467,24 @@ impl Cloud {
     }
     /// The user allowed V380 to step in when nothing else works.
     pub fn allowed_to_help(&self) -> bool { !self.never.load(Ordering::Relaxed) && self.signed_in() && self.state().saved["on"] == true }
+    /// Say so when a camera is of the kind that may not answer CamViewer at all.
+    fn explain(&self, device: u64, e: Fail) -> Fail {
+        let newest = self.state().saved["devices"].as_array().into_iter().flatten().any(|d| d["id"].as_u64() == Some(device) && d["newest"] == true);
+        if !newest || e.text == ENDED_TEXT { return e }
+        Fail::new(e.kind, format!("{} This is one of V380's newest cameras, and some of those need the V380 app when you are away from home.", e.text))
+    }
     fn attempt(&self, purpose: u8) -> Res<Line> {
+        self.try_once(purpose).map_err(|e| match self.device() { Some(d) => self.explain(d, e), None => e })
+    }
+    fn try_once(&self, purpose: u8) -> Res<Line> {
         let token = self.state().saved["token"].as_str().ok_or_else(|| bad("Sign in to V380 first."))?.to_string();
-        let (device, camera) = self.device().ok_or_else(|| bad(if self.forced() { "Choose a V380 camera from the camera list." } else { "Choose which V380 camera this is." }))?;
+        let device = self.device().ok_or_else(|| bad(if self.forced() { "Choose a V380 camera from the camera list." } else { "Choose which V380 camera this is." }))?;
         let agreed = |s: &State| s.agreement.as_ref().filter(|a| a.device == device && a.made.elapsed() < AGREEMENT_LIFE).map(|a| (a.key, a.sid));
         let saved = agreed(&self.state());
         let (key, sid) = match saved {
             Some(a) => a,
             None => {
-                let (key, sid) = self.agree(&token, device, &camera)?;
+                let (key, sid) = self.agree(&token, device)?;
                 self.state().agreement = Some(Agreement { device, key, sid, made: Instant::now() });
                 (key, sid)
             }
@@ -491,9 +506,10 @@ impl Cloud {
         post(to, path, &body, Some(&signature))
     }
     /// Agree a key with the camera. V380 passes the two public halves along; the key itself is never sent.
-    fn agree(&self, token: &str, device: u64, camera: &[u8; 32]) -> Res<(Key, u8)> {
-        if let Some(agreed) = self.exchange(token, device, camera)? { return Ok(agreed) }
-        // Cameras change their key now and then. V380 hands out the new one.
+    fn agree(&self, token: &str, device: u64) -> Res<(Key, u8)> {
+        let had = self.key_of(device);
+        if let Some(camera) = &had { if let Some(agreed) = self.exchange(token, device, camera)? { return Ok(agreed) } }
+        // Cameras change their key now and then, and V380's list leaves some out. This hands out the current one.
         let stamp = now();
         let sign = hex(&md5(format!("accesstoken={token}&deviceid={device}&timestamp={stamp}hsshop2016")));
         let reply = post(&self.servers.account, "/device/renew-public-key",
@@ -501,6 +517,7 @@ impl Cloud {
         let new = [&reply["public_key"], &reply["data"]["public_key"]].into_iter().find_map(Value::as_str).filter(|k| unb64(k).is_some_and(|k| k.len() == 32));
         let Some(new) = new else {
             let code = reply["error_code"].as_i64().filter(|c| *c != 0).or(reply["result"].as_i64()).unwrap_or(-1);
+            if had.is_none() { return Err(other(format!("V380 has no key for this camera (code {code}). Open it once in the V380 app, then sign in here again."))) }
             return Err(other(format!("The camera has a new key, and V380 did not hand it out (code {code}). Check that the camera is still on your V380 account, then sign in here again.")));
         };
         self.change(|v, _| if let Some(d) = v["devices"].as_array_mut().and_then(|a| a.iter_mut().find(|d| d["id"].as_u64() == Some(device))) { d["key"] = json!(new) })?;
@@ -619,7 +636,7 @@ mod tests {
     const SPS: [u8; 24] = [0x27,0x4d,0xe0,0x28,0x8d,0x68,0x05,0x00,0x7e,0x9d,0x24,0x7e,0x68,0xc9,0x2c,0x81,0x3d,0xb6,0x93,0x0e,0x68,0xe8,0x4e,0xc8];
 
     #[derive(Default)]
-    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, unlisted: bool }
+    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, unlisted: bool, newer: bool }
     type Shared = Arc<Mutex<World>>;
 
     fn world() -> (u16, Shared) {
@@ -698,8 +715,9 @@ mod tests {
             "/disk/get-host-list" => { assert_eq!(q["bucketindex"], 20); json!({"result": 0, "data": {"download": format!("127.0.0.1:{port}")}}) }
             "/device/list" if w.unlisted => json!({"result": 10007, "error_code": 10007, "data_bind": [DEVICE]}),
             "/device/list" => { assert!(q["accesstoken"].as_str().unwrap().starts_with(TOKEN)); json!({"result": 0, "user_id": 42, "data": [
-                {"device_id": DEVICE, "nickname": "Yard", "model": "HsAKDocC", "pver": 0, "public_key": b64(camera.as_bytes())},
-                {"device_id": 5, "nickname": "New", "pver": 3, "public_key": b64(camera.as_bytes())}]}) }
+                if w.newer { json!({"device_id": DEVICE, "nickname": "Yard", "type": 2, "pver": 3, "public_key": ""}) }
+                else { json!({"device_id": DEVICE, "nickname": "Yard", "model": "HsAKDocC", "pver": 0, "public_key": b64(camera.as_bytes())}) },
+                {"device_id": 5, "nickname": "First", "type": 1, "public_key": ""}]}) }
             "/device/renew-public-key" if w.moved => json!({"result": -1, "error_code": 10008}),
             "/device/renew-public-key" => {
                 assert_eq!((&q["accesstoken"], &q["deviceid"]), (&json!(token_after(w.logins)), &json!(DEVICE)));
@@ -851,6 +869,18 @@ mod tests {
         world.lock().unwrap().moved = false;
         cloud.reset();
 
+        // A newer camera, listed without its key: CamViewer asks for the key and connects the same way.
+        world.lock().unwrap().newer = true;
+        cloud.refresh().unwrap();
+        assert!(cloud.state().saved["devices"][0]["key"].is_null() && cloud.ready());
+        cloud.line(SETTINGS).unwrap();
+        assert!(cloud.state().saved["devices"][0]["key"].is_string());
+        let old: Vec<bool> = cloud.status()["devices"].as_array().unwrap().iter().map(|d| d["usable"] == true).collect();
+        assert_eq!(old, [true, false]);
+        world.lock().unwrap().newer = false;
+        cloud.refresh().unwrap();
+        cloud.reset();
+
         // V380 ended the sign-in: CamViewer signs in again and connects.
         if cfg!(windows) {
             world.lock().unwrap().ended = true;
@@ -990,7 +1020,7 @@ mod tests {
         // V380 withholds the camera list but still names the camera: it stays, and signing in still works.
         world.lock().unwrap().unlisted = true;
         cloud.refresh().unwrap();
-        assert_eq!((cloud.name_of(DEVICE).as_deref(), cloud.name_of(5).as_deref()), (Some("Yard"), Some("New")));
+        assert_eq!((cloud.name_of(DEVICE).as_deref(), cloud.name_of(5).as_deref()), (Some("Yard"), Some("First")));
         cloud.sign_out().unwrap();
         cloud.sign_in("me@example.org", "right", cfg!(windows)).unwrap();
         assert_eq!((cloud.user().unwrap(), cloud.name_of(DEVICE).is_some(), cloud.name_of(5)), (1, true, None));

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 pub struct Found { pub ip: String, pub xaddr: String }
 
 /// WS-Discovery probe.
-pub fn discover(seconds: f32, target: Option<&str>) -> std::io::Result<Vec<Found>> {
+/// Ask from this device's address `from` for ONVIF cameras, or only the camera at `target`.
+pub fn discover(seconds: f32, target: Option<&str>, from: std::net::Ipv4Addr) -> std::io::Result<Vec<Found>> {
     let id = hex(&random::<16>());
     let probe = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" \
 xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" \
@@ -19,15 +20,22 @@ xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><e:Header><w:MessageID>uuid
 <w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>\
 </e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>",
         &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..]);
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    let sock = UdpSocket::bind((from, 0))?;
     sock.set_multicast_ttl_v4(2)?;
     sock.send_to(probe.as_bytes(), (target.unwrap_or("239.255.255.250"), 3702))?;
-    let end = Instant::now() + Duration::from_secs_f32(seconds);
+    // Some cameras only answer the open question, and Wi-Fi loses such messages easily.
+    let open = probe.replace("<d:Types>dn:NetworkVideoTransmitter</d:Types>", "");
+    let (start, mut again) = (Instant::now(), 1);
+    let end = start + Duration::from_secs_f32(seconds);
     let (mut found, mut buf): (Vec<Found>, _) = (vec![], vec![0; 65535]);
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() { break }
-        sock.set_read_timeout(Some(left))?;
+        if again < 4 && start.elapsed() >= Duration::from_millis(400 * again) {
+            let _ = sock.send_to(if again % 2 == 1 { &open } else { &probe }.as_bytes(), (target.unwrap_or("239.255.255.250"), 3702));
+            again += 1;
+        }
+        sock.set_read_timeout(Some(left.min(Duration::from_millis(200))))?;
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
         let ip = from.ip().to_string();
         if target.is_some_and(|t| t != ip) || found.iter().any(|f| f.ip == ip) { continue }
@@ -114,7 +122,7 @@ impl Camera {
         if let Err(e) = c.setup() {
             if e.kind != Kind::Unavailable { return Err(e) }
             // Ask only the configured camera for its actual device endpoint.
-            let found = discover(1.5, Some(host)).ok().and_then(|f| f.into_iter().next()).map(|f| f.xaddr).unwrap_or_default();
+            let found = discover(1.5, Some(host), std::net::Ipv4Addr::UNSPECIFIED).ok().and_then(|f| f.into_iter().next()).map(|f| f.xaddr).unwrap_or_default();
             if found == c.device || !Url::parse(&found).is_some_and(|u| u.scheme == "http" && u.host == host && u.user.is_empty()) { return Err(e) }
             c.device = found;
             c.setup()?;

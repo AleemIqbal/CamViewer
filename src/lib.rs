@@ -10,6 +10,7 @@ pub mod mp4;
 pub mod onvif;
 pub mod replay;
 pub mod rtsp;
+pub mod scan;
 pub mod settings;
 #[cfg(windows)]
 pub mod startup;

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Audio { Aac { rate: u32, channels: u8 }, Pcmu, Pcma }
+pub enum Audio { Aac { rate: u32, channels: u8 }, Plain { code: Code, rate: u32, channels: u8 } }
+/// Sound that needs no real decoder. Pcm is 16-bit, little-endian unless `big`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Code { MuLaw, ALaw, Pcm { big: bool }, Adpcm }
 
 #[derive(Debug, Default)]
 struct Track { video: bool, pt: u8, codec: String, rate: u32, channels: u8, fmtp: String, control: String }
@@ -50,9 +53,10 @@ fn option<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
 }
 fn audio_format(t: &Track) -> Option<Audio> {
     match t.codec.as_str() {
-        "PCMU" | "G711U" | "G711-ULAW" if t.rate == 8000 => Some(Audio::Pcmu),
-        "PCMA" | "G711A" | "G711-ALAW" if t.rate == 8000 => Some(Audio::Pcma),
-        "MPEG4-GENERIC" if option(&t.fmtp, "sizelength") == Some("13") && option(&t.fmtp, "indexlength") == Some("3") =>
+        "PCMU" | "G711U" | "G711-ULAW" | "PCMA" | "G711A" | "G711-ALAW" | "L16" if t.rate >= 8000 => Some(Audio::Plain { rate: t.rate, channels: t.channels,
+            code: match t.codec.as_str() { "L16" => Code::Pcm { big: true }, "PCMU" | "G711U" | "G711-ULAW" => Code::MuLaw, _ => Code::ALaw } }),
+        // Cheap cameras leave these two out. They are the usual ones.
+        "MPEG4-GENERIC" if matches!(option(&t.fmtp, "sizelength"), None | Some("13")) && matches!(option(&t.fmtp, "indexlength"), None | Some("3")) =>
             Some(Audio::Aac { rate: t.rate, channels: t.channels }),
         _ => None,
     }

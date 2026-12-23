@@ -6,7 +6,7 @@ use crate::link::{self, Link};
 use crate::live::{Live, Source};
 use crate::motion::Motion;
 use crate::mp4;
-use crate::onvif::{self, Camera};
+use crate::onvif::Camera;
 use crate::settings;
 use crate::util::*;
 use crate::v380::{Mode, Session};
@@ -145,6 +145,16 @@ impl link::Home for App {
         })
     }
     fn camera(&self) -> Value { profile(&self.config()) }
+}
+
+/// Some cameras accept a delete and keep the position. Leave out the ones marked as deleted,
+/// and forget a mark once the camera has really let go of its position.
+fn hide_deleted(positions: &mut Value, mark: impl Fn(u64) -> PathBuf) {
+    let Some(list) = positions["pos_mark_details"].as_array_mut() else { return };
+    for n in (0..32).filter(|n| !list.contains(&json!(n))) { let _ = fs::remove_file(mark(n)); }
+    list.retain(|n| !n.as_u64().is_some_and(|n| mark(n).exists()));
+    let left = list.len();
+    positions["pos_mark_cnt"] = json!(left);
 }
 
 impl App {
@@ -354,6 +364,10 @@ impl App {
             m.suffix = if id == "main" { String::new() } else { format!("_{id}") };
         }
         self.cloud.use_camera(&text(c, "id"));
+        for one in std::iter::once(c).chain(c["others"].as_array().into_iter().flatten().filter_map(Value::as_object)) {
+            let lan = text(one, "lan_password");
+            crate::v380::know(&text(one, "ip"), if lan.is_empty() { text(one, "password") } else { lan });
+        }
         // V380 finds the camera by its number. The address only tells one camera from another.
         self.live.set_url(if server == "v380" { Url::parse(&format!("rtsp://v380/{}", self.cloud.viewing().map_or(0, |v| v.0))) } else { video_address(c) });
         let mut controls = self.controls.lock().unwrap();
@@ -478,8 +492,7 @@ impl App {
             "/api/presets" => self.answer(r, self.camera().and_then(|c| c.presets()).map(|p| json!({"presets":
                 p.iter().map(|(token, name)| json!({"token": token, "name": name})).collect::<Vec<_>>()}))),
             "/api/day-night" => self.answer(r, self.camera().and_then(|c| c.day_night(None)).map(|(modes, mode)| json!({"modes": modes, "mode": mode}))),
-            "/api/discover" => self.answer(r, onvif::discover(4., None).map_err(|_| other("The network could not be searched."))
-                .map(|f| json!({"cameras": f.iter().map(|f| json!({"ip": f.ip, "xaddr": f.xaddr})).collect::<Vec<_>>()}))),
+            "/api/discover" => r.json(200, &json!({"cameras": crate::scan::cameras()})),
             "/api/clips" => r.json(200, &self.clips()),
             "/api/clip" | "/api/download" => self.clip(q, r),
             "/api/cloud/days" => self.answer(r, self.cloud.days(q.get("camera").parse().unwrap_or(0)).map(|d| json!({"days": d}))),
@@ -602,6 +615,8 @@ impl App {
     }
 
     fn position_file(&self, n: u32) -> PathBuf { self.dir.join("positions").join(format!("{}_{n}.jpg", self.view(&self.config()).0)) }
+    /// Marks a deleted position that the camera still lists.
+    fn deleted_file(&self, n: u64) -> PathBuf { self.position_file(n as u32).with_extension("deleted") }
     /// Which saved positions have a picture, with a number that changes when it does.
     fn position_pictures(&self) -> Value {
         (0..32).filter_map(|n| {
@@ -831,12 +846,12 @@ impl App {
             }
             "/api/ptz/move" => {
                 self.motion.ignore(15);          // shortened again when the button is released
-                if self.cloud.active() { self.cloud.steer.turn(b["x"].as_f64().unwrap_or(0.), b["y"].as_f64().unwrap_or(0.)); return Ok(done) }
+                if self.cloud.active() || self.live.local() { self.cloud.steer.turn(b["x"].as_f64().unwrap_or(0.), b["y"].as_f64().unwrap_or(0.)); return Ok(done) }
                 self.camera()?.move_by(b["x"].as_f64().unwrap_or(0.), b["y"].as_f64().unwrap_or(0.)).map(|_| done)
             }
             "/api/ptz/stop" => {
                 self.motion.ignore(4);
-                if self.cloud.active() { self.cloud.steer.stop(); return Ok(done) }
+                if self.cloud.active() || self.live.local() { self.cloud.steer.stop(); return Ok(done) }
                 self.camera()?.stop().map(|_| done)
             }
             "/api/ptz/home" => { self.motion.ignore(10); self.camera()?.home(b["save"] == true).map(|_| done) }
@@ -888,17 +903,27 @@ impl App {
         let _one = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         let name = b["name"].as_str().unwrap_or("");
         let session = Session::new(&host, &password, cloud::SETTINGS)?;
+        let deleted = |n| self.deleted_file(n);
         let mut out = match action {
             "read" => settings::overview(&session)?,
             "set" => settings::write(&session, name, &b["value"])?,
             "do" => {
                 self.motion.ignore(match name { "go" | "guard" => 10, "calibrate" | "reboot" => 60, _ => 4 });
                 let out = settings::act(&session, name, &b["position"])?;
-                if let ("delete", Some(n)) = (name, number) { let _ = fs::remove_file(self.position_file(n as u32)); }
+                match (name, number) {
+                    ("save", Some(n)) => { let _ = fs::remove_file(deleted(n)); }
+                    ("delete", Some(n)) => {
+                        let mark = deleted(n);
+                        fs::create_dir_all(mark.parent().unwrap()).and_then(|_| fs::write(&mark, "")).map_err(|_| other("The position could not be deleted."))?;
+                        let _ = fs::remove_file(self.position_file(n as u32));
+                    }
+                    _ => {}
+                }
                 out
             }
             _ => return Err(bad("not found")),
         };
+        if let Some(p) = out.get_mut("positions") { hide_deleted(p, deleted) }
         if action == "read" || matches!(name, "save" | "delete") { out.insert("position_pictures".into(), self.position_pictures()); }
         Ok(Value::Object(out))
     }
@@ -1063,5 +1088,20 @@ mod tests {
         assert!(crate::cloud::forced().is_none() && get("/api/status")["server"] == "local");
         app.close();
         let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn deleted_positions_stay_hidden() {
+        let dir = std::env::temp_dir().join(format!("camviewer-deleted-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = |n: u64| dir.join(format!("main_{n}.deleted"));
+        let after = |list: Value| { let mut p = json!({"pos_mark_cnt": 9, "pos_mark_details": list}); hide_deleted(&mut p, mark); p };
+        fs::write(mark(1), "").unwrap();
+        assert_eq!(after(json!([0, 1])), json!({"pos_mark_cnt": 1, "pos_mark_details": [0]}));
+        assert!(mark(1).exists());
+        after(json!([0]));                                     // the camera let go of it, so a new one there counts
+        assert_eq!(after(json!([0, 1]))["pos_mark_cnt"], 2);
+        let mut odd = json!({});
+        hide_deleted(&mut odd, mark);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

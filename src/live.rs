@@ -32,7 +32,9 @@ pub struct State {
 
 pub struct Live { state: Mutex<State>, news: Condvar, target: Mutex<(Option<Url>, Arc<AtomicBool>)>, wake: Condvar, paused: AtomicBool,
     /// Set for the extra cameras of the grid: each keeps to its own camera and way.
-    only: Option<Source>, closed: AtomicBool }
+    only: Option<Source>, closed: AtomicBool,
+    /// The picture comes over V380's own service at home, because the camera's RTSP is off.
+    local: AtomicBool }
 
 pub enum Source {
     /// The camera's address, and another one to try when that does not work.
@@ -51,7 +53,7 @@ impl Live {
         let live = Arc::new(Live {
             state: Mutex::new(State { params: None, recent: VecDeque::new(), epoch: 0, status: "Not configured".into(), fps: 0., seq: 0,
                 writer: None, recording: None, record_error: String::new(), audio: None, audio_name: String::new(), listeners: vec![] }),
-            news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, closed: AtomicBool::new(false) });
+            news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, closed: AtomicBool::new(false), local: AtomicBool::new(false) });
         let me = live.clone();
         std::thread::spawn(move || me.run());
         live
@@ -83,6 +85,23 @@ impl Live {
         self.closed.store(true, Ordering::Relaxed);
         self.pause(true);
     }
+    pub fn local(&self) -> bool { self.local.load(Ordering::Relaxed) }
+    /// RTSP, or V380's own service on this network when the camera has no RTSP.
+    fn direct(&self, url: &Url, stop: &Arc<AtomicBool>, feed: &mut Feed, steer: &crate::v380::Steer) -> Res<()> {
+        match rtsp::play(url, stop, feed) {
+            Err(e) if e.kind == Kind::Unavailable && feed.count == 0 && !stop.load(Ordering::Relaxed) => match crate::v380::beside(&url.host) {
+                Some(line) => {
+                    self.local.store(true, Ordering::Relaxed);
+                    let result = line.and_then(|l| crate::v380::play(l, if self.only.is_none() { 2 } else { 1 }, stop, feed, steer));
+                    self.local.store(false, Ordering::Relaxed);
+                    // Its reason says more than that RTSP is missing. V380's servers may still step in.
+                    result.map_err(|e| if feed.count == 0 { Fail::new(Kind::Unavailable, e.text) } else { e })
+                }
+                None => Err(e),
+            },
+            result => result,
+        }
+    }
     fn say(&self, text: impl Into<String>) { self.state().status = text.into() }
 
     fn run(self: Arc<Self>) {
@@ -98,8 +117,10 @@ impl Live {
                 (target.0.clone().unwrap(), target.1.clone())
             };
             self.say("Connecting...");
+            let (account, idle) = (cloud::any(), crate::v380::Steer::default());
+            let steer = account.as_ref().map_or(&idle, |c| &c.steer);
             let mut feed = Feed { live: &self, stop: stop.clone(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match if let Some(only) = &self.only { play_only(only, &stop, &mut feed) } else if let Some(c) = cloud::forced() { self.through_v380(&c, &url, &stop, &mut feed) } else { rtsp::play(&url, &stop, &mut feed) } {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match if let Some(only) = &self.only { play_only(&self, only, &stop, &mut feed) } else if let Some(c) = cloud::forced() { self.through_v380(&c, &url, &stop, &mut feed) } else { self.direct(&url, &stop, &mut feed, steer) } {
                 Err(e) if self.only.is_none() && e.kind == Kind::Unavailable && cloud::forced().is_none() && !stop.load(Ordering::Relaxed) => match cloud::ready() {
                     Some(c) => self.through_v380(&c, &url, &stop, &mut feed),
                     None => Err(e),
@@ -213,9 +234,9 @@ impl Live {
         }
     }
 }
-fn play_only(source: &Source, stop: &Arc<AtomicBool>, feed: &mut Feed) -> Res<()> {
+fn play_only(live: &Live, source: &Source, stop: &Arc<AtomicBool>, feed: &mut Feed) -> Res<()> {
     match source {
-        Source::Address(url, spare) => match (rtsp::play(url, stop, feed), spare) {
+        Source::Address(url, spare) => match (live.direct(url, stop, feed, &Default::default()), spare) {
             // It answered, but has no such picture.
             (Err(e), Some(spare)) if feed.count == 0 && !matches!(e.kind, Kind::Unavailable | Kind::NoReply | Kind::Login) && !stop.load(Ordering::Relaxed) => rtsp::play(spare, stop, feed),
             (result, _) => result,

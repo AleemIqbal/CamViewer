@@ -1,7 +1,7 @@
 //! V380 protocol (third generation, TCP 8089): login, settings, talk, alarm and video.
 //! Talks only to the camera address, or the opened line, that it is given.
 use crate::cloud::{LIVE, SETTINGS};
-use crate::rtsp::{Audio, Sink};
+use crate::rtsp::{Audio, Code, Sink};
 use crate::util::*;
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ const STREAM: u32 = 0x30202;
 const MEDIA_INFO: u64 = 0x30204;
 const H264: u64 = 4;
 const AAC: u64 = 102;
+const ADPCM_BLOCK: usize = 256;
 pub const ACTION: u32 = 0x30308;
 pub const ABILITY: u32 = 0x3030A;
 pub const OK: i64 = 1000;
@@ -419,9 +420,10 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
                             return Err(other("The camera sends H.265 video here. Choose H.264 in the camera's own settings."));
                         }
                         let a = &m["params"]["aattr"];
-                        sound = (number(&a["codec"]) == Some(AAC)).then(|| Audio::Aac {
-                            rate: number(&a["samplerate"]).unwrap_or(16000) as u32, channels: number(&a["chns"]).unwrap_or(1) as u8 });
-                        sink.ready(sound.as_ref(), if a.is_object() && sound.is_none() { "V380" } else { "" });
+                        let codec = number(&a["codec"]);
+                        sound = sound_format(codec, number(&a["samplerate"]), number(&a["chns"]));
+                        let name = match codec { None => String::new(), Some(105) => "G.726".into(), Some(106) => "MP3".into(), Some(108) => "Speex".into(), Some(n) => format!("V380 type {n}") };
+                        sink.ready(sound.as_ref(), if sound.is_some() { "" } else { &name });
                         told = true;
                     }
                     _ => if m["result"]["code"] == 1109 {
@@ -435,6 +437,7 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
         };
         if !told { continue }
         if media.kind == SOUND {
+            if let Some(format @ Audio::Plain { .. }) = &sound { sink.audio(format, &media.data); continue }
             // ADTS: a 7-byte header, or 9 with a checksum, before each AAC frame.
             if let (Some(format), [0xFF, second, ..]) = (&sound, &media.data[..]) {
                 if let Some(frame) = media.data.get(if second & 1 == 1 { 7 } else { 9 }..) { sink.audio(format, frame) }
@@ -451,6 +454,33 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
         if !picture.is_empty() { sink.picture(&picture, media.stamp.wrapping_mul(90) as u32, media.kind == KEY_PICTURE) }
     }
     Ok(())
+}
+
+/// V380's own numbers for sound formats.
+fn sound_format(codec: Option<u64>, rate: Option<u64>, channels: Option<u64>) -> Option<Audio> {
+    let channels = channels.unwrap_or(1).clamp(1, 2) as u8;
+    let code = match codec? {
+        AAC => return Some(Audio::Aac { rate: rate.unwrap_or(16000) as u32, channels }),
+        100 => Code::Pcm { big: false },
+        101 => Code::Adpcm,
+        103 => Code::ALaw,
+        104 => Code::MuLaw,
+        _ => return None,
+    };
+    let rate = rate.unwrap_or(8000);
+    (8000..=48000).contains(&rate).then_some(Audio::Plain { code, rate: rate as u32, channels })
+}
+
+// ------------------------------------------- video without RTSP ---
+static KNOWN: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+/// The LAN password of a saved camera, for when its RTSP service is off.
+pub fn know(host: &str, password: String) {
+    if !host.is_empty() { KNOWN.lock().unwrap().insert(host.into(), password); }
+}
+/// A line to a saved camera on this network that offers V380's own service. None when there is no such service.
+pub fn beside(host: &str) -> Option<Res<Line>> {
+    let password = KNOWN.lock().unwrap().get(host).cloned()?;
+    crate::link::here(host, PORT).then(|| Line::local(host, &password))
 }
 
 /// Wait for one full picture: its size, and whether the camera sends sound.
@@ -496,6 +526,21 @@ impl Adpcm {
         }
         out
     }
+}
+
+pub fn from_adpcm(data: &[u8]) -> Vec<i16> {
+    let mut out = vec![];
+    for block in data.chunks(ADPCM_BLOCK).filter(|b| b.len() > 4) {
+        let (mut value, mut index) = (i16::from_le_bytes([block[0], block[1]]) as i32, (block[2] as i32).min(88));
+        out.push(value as i16);
+        for code in block[4..].iter().flat_map(|b| [b & 15, b >> 4]).map(i32::from) {
+            let change = (2 * (code & 7) + 1) * STEPS[index as usize] >> 3;
+            value = (value + if code & 8 != 0 { -change } else { change }).clamp(-32768, 32767);
+            index = (index + if code & 7 < 4 { -1 } else { 2 * (code & 7) - 6 }).clamp(0, 88);
+            out.push(value as i16);
+        }
+    }
+    out
 }
 
 pub fn flag(ability: &Value, group: &str, index: usize, bit: i64) -> bool {
@@ -602,6 +647,52 @@ impl Drop for Talk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The user's own camera, watched without RTSP: cargo test --lib real_local -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_local() {
+        let c: Value = serde_json::from_slice(&std::fs::read("../config.json").unwrap()).unwrap();
+        let password = ["lan_password", "password"].iter().filter_map(|k| c[*k].as_str()).find(|p| !p.is_empty()).unwrap_or("");
+        let host = c["ip"].as_str().unwrap();
+        assert!(beside(host).is_none());
+        know(host, password.into());
+        for quality in [2, 1] {
+            struct Look { size: Option<(u32, u32)>, sound: Option<Audio>, heard: usize, seen: usize }
+            impl Sink for Look {
+                fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps) }
+                fn picture(&mut self, _: &[Vec<u8>], _: u32, _: bool) { self.seen += 1 }
+                fn audio(&mut self, _: &Audio, _: &[u8]) { self.heard += 1 }
+                fn ready(&mut self, a: Option<&Audio>, _: &str) { self.sound = a.cloned() }
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let over = stop.clone();
+            std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(12)); over.store(true, Ordering::Relaxed) });
+            let mut look = Look { size: None, sound: None, heard: 0, seen: 0 };
+            let result = play(beside(host).unwrap().unwrap(), quality, &stop, &mut look, &Default::default());
+            println!("quality {quality}: {:?} {:?}, {} pictures, {} sounds, {:?}", look.size, look.sound, look.seen, look.heard, result.err().map(|e| e.text));
+        }
+    }
+    #[test]
+    fn sound_formats() {
+        let wave: Vec<i16> = (0..CHUNK).map(|i| ((i as f64 * 0.2).sin() * 8000.) as i16).collect();
+        let mut coder = Adpcm::default();
+        coder.encode(&wave);
+        let packed = coder.encode(&wave);
+        assert_eq!(packed.len(), ADPCM_BLOCK);
+        let back = from_adpcm(&packed);
+        assert_eq!(back.len(), CHUNK);
+        assert!(back.iter().zip(&wave).all(|(a, b)| (*a as i32 - *b as i32).abs() < 1200));
+        assert!(from_adpcm(&[1, 2, 200]).is_empty() && !from_adpcm(&[1, 2, 200, 0, 255]).is_empty());
+        let plain = |code, rate| Some(Audio::Plain { code, rate, channels: 1 });
+        assert_eq!(sound_format(Some(101), Some(8000), Some(1)), plain(Code::Adpcm, 8000));
+        assert_eq!(sound_format(Some(103), Some(16000), None), plain(Code::ALaw, 16000));
+        assert_eq!(sound_format(Some(104), None, None), plain(Code::MuLaw, 8000));
+        assert_eq!((sound_format(Some(105), Some(8000), None), sound_format(None, None, None), sound_format(Some(100), Some(0), None)), (None, None, None));
+        // 16 kHz becomes 8 kHz: half as many samples of two bytes.
+        let format = plain(Code::Pcm { big: false }, 16000).unwrap();
+        let pcm: Vec<u8> = [1000i16; 400].iter().flat_map(|s| s.to_le_bytes()).collect();
+        assert_eq!(crate::audio::Decoder::new(&format).decode(&pcm), [1000i16; 200].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
+    }
     #[test]
     fn camera_numbers() {
         let answer = b"NVDEVRESULT^300^00:11:22:33:44:55^192.168.1.9^255.255.255.0^192.168.1.1^87654321^1^x";
