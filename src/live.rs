@@ -97,7 +97,15 @@ impl Live {
                     // Its reason says more than that RTSP is missing. V380's servers may still step in.
                     result.map_err(|e| if feed.count == 0 { Fail::new(Kind::Unavailable, e.text) } else { e })
                 }
-                None => Err(e),
+                None => match crate::old::beside(&url.host) {
+                    Some(line) => {
+                        self.local.store(true, Ordering::Relaxed);
+                        let result = line.and_then(|l| l.play(if self.only.is_none() { 2 } else { 1 }, stop, feed, steer));
+                        self.local.store(false, Ordering::Relaxed);
+                        result.map_err(|e| if feed.count == 0 { Fail::new(Kind::Unavailable, e.text) } else { e })
+                    }
+                    None => Err(e),
+                },
             },
             result => result,
         }
@@ -150,7 +158,7 @@ impl Live {
     /// Leaves V380's servers again as soon as the camera can be reached without them, unless the user picked them.
     fn through_v380(&self, cloud: &cloud::Cloud, url: &Url, stop: &Arc<AtomicBool>, feed: &mut Feed) -> Res<()> {
         self.say("Connecting through V380...");
-        let line = cloud.line(cloud::LIVE)?;
+        let way = cloud.watch()?;
         let leave = Arc::new(AtomicBool::new(false));
         struct Using<'a>(&'a cloud::Cloud, Arc<AtomicBool>);
         impl Drop for Using<'_> { fn drop(&mut self) { self.0.set_active(false); self.1.store(true, Ordering::Relaxed) } }
@@ -169,7 +177,7 @@ impl Live {
             }
         });
         // The small picture: V380's relays are too slow to keep the large one moving.
-        crate::v380::play(line, 1, &leave, feed, &cloud.steer)
+        way.play(1, &leave, feed, &cloud.steer)
     }
 
     /// Wait for pictures after `seq`. The first call (None) starts at the newest full picture.
@@ -241,7 +249,7 @@ fn play_only(live: &Live, source: &Source, stop: &Arc<AtomicBool>, feed: &mut Fe
             (Err(e), Some(spare)) if feed.count == 0 && !matches!(e.kind, Kind::Unavailable | Kind::NoReply | Kind::Login) && !stop.load(Ordering::Relaxed) => rtsp::play(spare, stop, feed),
             (result, _) => result,
         },
-        Source::V380(id, cloud) => crate::v380::play(cloud.line_to(*id)?, 1, stop, feed, &Default::default()),
+        Source::V380(id, cloud) => cloud.watch_to(*id)?.play(1, stop, feed, &Default::default()),
     }
 }
 fn forget(s: &mut State) {

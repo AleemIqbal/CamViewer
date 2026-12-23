@@ -154,7 +154,7 @@ pub(crate) fn close_media(kind: u8, sequence: u32, stamp: u64, data: &[u8], key:
     out
 }
 /// The NAL units between 00 00 01 marks.
-fn nals(data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn nals(data: &[u8]) -> Vec<&[u8]> {
     let (mut out, mut from, mut i) = (vec![], None, 0);
     while i + 3 <= data.len() {
         if data[i..i + 3] != [0, 0, 1] { i += 1; continue }
@@ -378,7 +378,7 @@ impl Steer {
     }
     pub fn stop(&self) { self.0.lock().unwrap().1 = 0 }
     /// A short tap still gives one command. A held button ends by itself if its release never arrives.
-    fn next(&self) -> Option<u8> {
+    pub(crate) fn next(&self) -> Option<u8> {
         let mut s = self.0.lock().unwrap();
         if s.2.is_some_and(|t| t.elapsed() > TURN_LIMIT) { *s = (0, 0, None) }
         let way = if s.0 != 0 { s.0 } else { s.1 };
@@ -484,7 +484,7 @@ pub fn beside(host: &str) -> Option<Res<Line>> {
 }
 
 /// Wait for one full picture: its size, and whether the camera sends sound.
-pub fn sample(line: Line, limit: Duration) -> Res<(u32, u32, bool)> {
+pub fn sample(way: crate::cloud::Way, limit: Duration) -> Res<(u32, u32, bool)> {
     struct One { size: Option<(u32, u32)>, sound: bool, stop: Arc<AtomicBool> }
     impl Sink for One {
         fn params(&mut self, sps: &[u8], _: &[u8]) { self.size = crate::mp4::size(sps) }
@@ -496,7 +496,7 @@ pub fn sample(line: Line, limit: Duration) -> Res<(u32, u32, bool)> {
     let mut one = One { size: None, sound: false, stop: stop.clone() };
     let late = stop.clone();
     std::thread::spawn(move || { std::thread::sleep(limit); late.store(true, Ordering::Relaxed) });
-    play(line, 1, &stop, &mut one, &Steer::default())?;
+    way.play(1, &stop, &mut one, &Steer::default())?;
     one.size.map(|(w, h)| (w, h, one.sound)).ok_or_else(|| Fail::new(Kind::NoReply, "V380 connected, but the camera sent no picture."))
 }
 
@@ -529,16 +529,18 @@ impl Adpcm {
 }
 
 pub fn from_adpcm(data: &[u8]) -> Vec<i16> {
-    let mut out = vec![];
-    for block in data.chunks(ADPCM_BLOCK).filter(|b| b.len() > 4) {
-        let (mut value, mut index) = (i16::from_le_bytes([block[0], block[1]]) as i32, (block[2] as i32).min(88));
+    data.chunks(ADPCM_BLOCK).flat_map(adpcm_block).collect()
+}
+/// One block, however long: where it starts, then four bits for each sample.
+pub(crate) fn adpcm_block(block: &[u8]) -> Vec<i16> {
+    if block.len() <= 4 { return vec![] }
+    let (mut value, mut index) = (i16::from_le_bytes([block[0], block[1]]) as i32, (block[2] as i32).min(88));
+    let mut out = vec![value as i16];
+    for code in block[4..].iter().flat_map(|b| [b & 15, b >> 4]).map(i32::from) {
+        let change = (2 * (code & 7) + 1) * STEPS[index as usize] >> 3;
+        value = (value + if code & 8 != 0 { -change } else { change }).clamp(-32768, 32767);
+        index = (index + if code & 7 < 4 { -1 } else { 2 * (code & 7) - 6 }).clamp(0, 88);
         out.push(value as i16);
-        for code in block[4..].iter().flat_map(|b| [b & 15, b >> 4]).map(i32::from) {
-            let change = (2 * (code & 7) + 1) * STEPS[index as usize] >> 3;
-            value = (value + if code & 8 != 0 { -change } else { change }).clamp(-32768, 32767);
-            index = (index + if code & 7 < 4 { -1 } else { 2 * (code & 7) - 6 }).clamp(0, 88);
-            out.push(value as i16);
-        }
     }
     out
 }

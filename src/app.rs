@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 type Config = Map<String, Value>;
 type Io = std::io::Result<()>;
-const FIELDS: [&str; 7] = ["ip", "user", "password", "lan_password", "onvif_port", "rtsp_url", "name"];
+const FIELDS: [&str; 8] = ["v380_number", "ip", "user", "password", "lan_password", "onvif_port", "rtsp_url", "name"];
 const HIDDEN: &str = "********";
 const PAGES: [(&str, &str, &[u8]); 9] = [
     ("/", "text/html; charset=utf-8", include_bytes!("../ui/index.html")),
@@ -36,7 +36,7 @@ const PAGES: [(&str, &str, &[u8]); 9] = [
 ];
 
 fn defaults() -> Config {
-    json!({"ip": "", "user": "admin", "password": "", "lan_password": "", "onvif_port": 8899, "rtsp_url": "", "name": "Camera 01"})
+    json!({"ip": "", "user": "admin", "password": "", "lan_password": "", "onvif_port": 8899, "rtsp_url": "", "v380_number": "", "name": "Camera 01"})
         .as_object().unwrap().clone()
 }
 fn text(c: &Config, key: &str) -> String { c.get(key).and_then(Value::as_str).unwrap_or("").to_string() }
@@ -377,6 +377,9 @@ impl App {
         for one in std::iter::once(c).chain(c["others"].as_array().into_iter().flatten().filter_map(Value::as_object)) {
             let lan = text(one, "lan_password");
             crate::v380::know(&text(one, "ip"), if lan.is_empty() { text(one, "password") } else { lan });
+            // A camera from before that service: by what the user typed, else as V380's list has it.
+            let typed = text(one, "v380_number").trim().parse().ok().map(|device| crate::old::Account { device, user: text(one, "user"), password: text(one, "password") });
+            crate::old::know(&text(one, "ip"), typed.or_else(|| self.cloud.entry_of(&text(one, "id"))));
         }
         // V380 finds the camera by its number. The address only tells one camera from another.
         self.live.set_url(if server == "v380" { Url::parse(&format!("rtsp://v380/{}", self.cloud.viewing().map_or(0, |v| v.0))) } else { video_address(c) });
@@ -485,7 +488,7 @@ impl App {
                     let own = |id: u64| v["chosen_all"].as_object().and_then(|m| m.iter().find(|(_, d)| d.as_u64() == Some(id))).map(|(k, _)| k.clone());
                     let all: Vec<Value> = v["devices"].as_array().into_iter().flatten().filter_map(|d| {
                         let id = d["id"].as_u64()?;
-                        Some(json!({"id": id, "name": d["name"], "ip": format!("V380 ID {id}"), "active": current == Some(id), "usable": d["usable"],
+                        Some(json!({"id": id, "name": d["name"], "ip": format!("V380 ID {id}"), "active": current == Some(id), "old": d["old"],
                             "cover": own(id).unwrap_or_else(|| format!("{id:08x}"))}))
                     }).collect();
                     return r.json(200, &json!({"server": "v380", "cameras": all}));
@@ -681,6 +684,7 @@ impl App {
                     if k.contains("password") && v == HIDDEN { continue }
                     if k == "rtsp_url" && !v.is_empty() && Url::parse(v).map_or(true, |u| u.scheme != "rtsp") { return Err(bad("The video address must start with rtsp://")) }
                     if k == "ip" && v.contains(|c: char| !(c.is_ascii_alphanumeric() || ".-_".contains(c))) { return Err(bad("Check the camera IP address.")) }
+                    if k == "v380_number" && !v.trim().is_empty() && v.trim().parse::<u32>().is_err() { return Err(bad("The V380 number has digits only.")) }
                     new[k] = json!(v);
                 }
                 let name: String = text(&new, "name").trim().chars().take(40).collect();
@@ -883,7 +887,7 @@ impl App {
     fn v380_test(&self) -> Res<Value> {
         self.cloud.reset();
         let start = Instant::now();
-        let (width, height, sound) = crate::v380::sample(self.cloud.line(cloud::LIVE)?, Duration::from_secs(25))?;
+        let (width, height, sound) = crate::v380::sample(self.cloud.watch()?, Duration::from_secs(25))?;
         Ok(json!({"ok": true, "width": width, "height": height, "sound": sound, "seconds": (start.elapsed().as_secs_f64() * 10.).round() / 10.}))
     }
 

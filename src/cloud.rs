@@ -42,7 +42,7 @@ const AGREEMENT_LIFE: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub(crate) struct Place { pub host: String, pub port: u16, pub https: bool }
 #[derive(Clone)]
-struct Servers { account: Place, exchange: Place, dispatch: Place, anywhere: bool }
+struct Servers { account: Place, exchange: Place, dispatch: Place, old: crate::old::Servers, anywhere: bool }
 impl Servers {
     fn real() -> Servers {
         let place = |host: &str, port, https| Place { host: host.into(), port, https };
@@ -51,13 +51,23 @@ impl Servers {
             return Servers::pretend(port);
         }
         Servers { account: place("mapi.av380.net", 443, true), exchange: place("secret.av380.net", 80, false),
-            dispatch: place("dispatch.av380.net", 8001, false), anywhere: false }
+            dispatch: place("dispatch.av380.net", 8001, false), old: crate::old::Servers::real(), anywhere: false }
     }
     fn pretend(port: u16) -> Servers {
         let here = Place { host: "127.0.0.1".into(), port, https: false };
-        Servers { account: here.clone(), exchange: here.clone(), dispatch: here, anywhere: true }
+        Servers { account: here.clone(), exchange: here.clone(), dispatch: here, old: crate::old::Servers::pretend(port), anywhere: true }
     }
 }
+
+/// A connection for video. The first cameras speak another language than all later ones.
+pub enum Way { New(Line), Old(crate::old::Line) }
+impl Way {
+    pub fn play(self, quality: u8, stop: &AtomicBool, sink: &mut dyn crate::rtsp::Sink, steer: &Steer) -> Res<()> {
+        match self { Way::New(line) => crate::v380::play(line, quality, stop, sink, steer), Way::Old(line) => line.play(quality, stop, sink, steer) }
+    }
+}
+/// What only later cameras can do from away.
+const TOO_OLD: &str = "This is an older V380 camera. CamViewer shows its video and turns it, but its settings, Speak and Alarm are not available here.";
 
 struct Agreement { device: u64, key: Key, sid: u8, made: Instant }
 #[derive(Default)]
@@ -221,10 +231,22 @@ impl Cloud {
     }
     pub fn signed_in(&self) -> bool { self.state().saved["token"].is_string() }
     fn usable(s: &State) -> Vec<u64> {
-        s.saved["devices"].as_array().into_iter().flatten().filter(|d| Self::can_use(d)).filter_map(|d| d["id"].as_u64()).collect()
+        s.saved["devices"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_u64()).collect()
     }
-    /// Only the first cameras, which V380 reaches in another way, are out. A key that is missing is asked for when needed.
-    fn can_use(d: &Value) -> bool { d["key"].is_string() || d["old"] != true }
+    /// The first cameras, which V380 reaches in another way.
+    fn is_old(d: &Value) -> bool { d["old"] == true && !d["key"].is_string() }
+    fn old(&self, id: u64) -> bool { self.state().saved["devices"].as_array().into_iter().flatten().any(|d| d["id"].as_u64() == Some(id) && Self::is_old(d)) }
+    /// The camera's own user name and password, which V380's list hands out for the first cameras.
+    fn entry(&self, id: u64) -> Option<crate::old::Account> {
+        let sealed = self.state().saved["devices"].as_array()?.iter().find(|d| d["id"].as_u64() == Some(id))?["entry"].as_str().and_then(unb64)?;
+        let (user, password) = serde_json::from_slice(&crate::vault::open(&sealed)?).ok()?;
+        Some(crate::old::Account { device: id as u32, user, password })
+    }
+    /// The same, for the V380 camera that one of CamViewer's own cameras is.
+    pub fn entry_of(&self, own: &str) -> Option<crate::old::Account> {
+        let id = self.state().saved["chosen"][own].as_u64()?;
+        self.entry(id).filter(|_| self.old(id))
+    }
     /// The V380 camera to show when V380 is the picked server: number, name, and which of CamViewer's own cameras it is.
     pub fn viewing(&self) -> Option<(u64, String, Option<String>)> {
         let s = self.state();
@@ -275,7 +297,7 @@ impl Cloud {
     pub fn status(&self) -> Value {
         let s = self.state();
         let devices: Vec<Value> = s.saved["devices"].as_array().into_iter().flatten()
-            .map(|d| json!({"id": d["id"], "name": d["name"], "model": d["model"], "usable": Self::can_use(d)})).collect();
+            .map(|d| json!({"id": d["id"], "name": d["name"], "model": d["model"], "old": Self::is_old(d)})).collect();
         json!({"signed_in": s.saved["token"].is_string(), "on": s.saved["on"] == true, "account": s.saved["account"],
             "devices": devices, "chosen": s.saved["chosen"].get(&s.camera), "active": self.active(),
             "remembered": s.saved["login"].is_string() && !s.turned_down,
@@ -357,7 +379,7 @@ impl Cloud {
         let (devices, listed) = self.cameras(token)?;
         let number = if listed.is_null() { reply["data"]["user_id"].clone() } else { listed };
         let login = if keep { crate::vault::seal(&serde_json::to_vec(&json!([user, password])).unwrap()).map(|d| b64(&d)) } else { None };
-        let usable: Vec<u64> = devices.iter().filter(|d| Self::can_use(d)).filter_map(|d| d["id"].as_u64()).collect();
+        let usable: Vec<u64> = devices.iter().filter_map(|d| d["id"].as_u64()).collect();
         self.change(|v, camera| {
             let known = |id: &Value| id.as_u64().is_some_and(|id| usable.contains(&id));
             let mut chosen = v["chosen"].as_object().cloned().unwrap_or_default();
@@ -402,7 +424,14 @@ impl Cloud {
                 .unwrap_or("Camera").chars().filter(|c| !c.is_control()).take(40).collect();
             let key = d["public_key"].as_str().filter(|k| unb64(k).is_some_and(|k| k.len() == 32));
             let mut out = json!({"id": id, "name": name, "model": d["model"].as_str().unwrap_or(""), "key": key});
-            if key.is_none() && number(&d["type"]).is_some_and(|t| t < NEW_PLATFORM) { out["old"] = json!(true) }
+            if key.is_none() && number(&d["type"]).is_some_and(|t| t < NEW_PLATFORM) {
+                out["old"] = json!(true);
+                let text = |k: &str| d[k].as_str().map(str::to_string).or_else(|| d[k].as_u64().map(|n| n.to_string())).unwrap_or_default();
+                let user = Some(text("device_account")).filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "admin".into());
+                // Only kept sealed by the system, like the V380 login.
+                out["entry"] = json!(crate::old::listed_password(&text("device_password"), &text("rand_key"), number(&d["ver"]).unwrap_or(0))
+                    .and_then(|p| crate::vault::seal(&serde_json::to_vec(&json!([user, p])).unwrap())).map(|d| b64(&d)));
+            }
             // V380's app calls these over a message service first, and like this when that fails.
             if number(&d["pver"]).unwrap_or(0) >= NEWEST { out["newest"] = json!(true) }
             Some(out)
@@ -435,6 +464,7 @@ impl Cloud {
     // --------------------------------------------------- connection ---
     /// A connection to the camera through V380's servers.
     pub fn line(&self, purpose: u8) -> Res<Line> {
+        if self.device().is_some_and(|id| self.old(id)) { return Err(other(TOO_OLD)) }
         if let Some((at, e)) = &self.state().failed { if at.elapsed() < PAUSE { return Err(e.clone()) } }
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = self.state().agreement.is_none();
@@ -453,8 +483,37 @@ impl Cloud {
         };
         result
     }
+    /// Video of the camera in use.
+    pub fn watch(&self) -> Res<Way> {
+        let Some(id) = self.device().filter(|id| self.old(*id)) else { return self.line(LIVE).map(Way::New) };
+        if let Some((at, e)) = &self.state().failed { if at.elapsed() < PAUSE { return Err(e.clone()) } }
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.reach_old(id);
+        self.state().failed = result.as_ref().err().map(|e| (Instant::now(), Fail::new(Kind::Unavailable, e.text.clone())));
+        result.map(Way::Old)
+    }
     /// Video of any camera on the account, next to the one in view. The grid uses it.
-    pub fn line_to(&self, device: u64) -> Res<Line> {
+    pub fn watch_to(&self, device: u64) -> Res<Way> {
+        if self.old(device) { self.reach_old(device).map(Way::Old) } else { self.line_to(device).map(Way::New) }
+    }
+    fn reach_old(&self, id: u64) -> Res<crate::old::Line> {
+        let try_with = |who: &crate::old::Account| crate::old::away(&self.servers.old, who, &|host| self.allowed(host));
+        let had = self.entry(id);
+        match had.as_ref().map(try_with) {
+            Some(Err(e)) if e.kind == Kind::Login => {
+                // The password may have been changed since the list was read. A second try with the same one could lock the camera.
+                self.refresh()?;
+                match self.entry(id).filter(|new| Some(new) != had.as_ref()) { Some(new) => try_with(&new), None => Err(e) }
+            }
+            Some(result) => result,
+            None => {
+                self.refresh()?;
+                let who = self.entry(id).ok_or_else(|| other("V380 did not hand out this camera's password. Open the camera once in the V380 app, then sign in here again."))?;
+                try_with(&who)
+            }
+        }
+    }
+    fn line_to(&self, device: u64) -> Res<Line> {
         self.signed(|token| {
             let (key, sid) = self.agree(token, device)?;
             self.reach(token, device, LIVE, key, sid)
@@ -636,7 +695,7 @@ mod tests {
     const SPS: [u8; 24] = [0x27,0x4d,0xe0,0x28,0x8d,0x68,0x05,0x00,0x7e,0x9d,0x24,0x7e,0x68,0xc9,0x2c,0x81,0x3d,0xb6,0x93,0x0e,0x68,0xe8,0x4e,0xc8];
 
     #[derive(Default)]
-    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, unlisted: bool, newer: bool }
+    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, unlisted: bool, newer: bool, old: crate::old::tests::Shared, listed: Option<String> }
     type Shared = Arc<Mutex<World>>;
 
     fn world() -> (u16, Shared) {
@@ -686,6 +745,9 @@ mod tests {
         let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", out.len()).as_bytes()).and_then(|_| c.write_all(&out));
     }
     fn site(mut c: TcpStream, world: &Shared, secret: &StaticSecret, port: u16, relay: u16) {
+        // The pretend servers for the first cameras share this address. Their questions are not HTTP.
+        let mut first = [0];
+        if c.peek(&mut first).is_ok_and(|n| n == 1) && !matches!(first[0], b'G' | b'P') { let old = world.lock().unwrap().old.clone(); std::thread::spawn(move || crate::old::tests::serve(c, old)); return }
         let mut data = vec![];
         let (head, body) = loop {
             let mut part = [0; 4096];
@@ -717,7 +779,7 @@ mod tests {
             "/device/list" => { assert!(q["accesstoken"].as_str().unwrap().starts_with(TOKEN)); json!({"result": 0, "user_id": 42, "data": [
                 if w.newer { json!({"device_id": DEVICE, "nickname": "Yard", "type": 2, "pver": 3, "public_key": ""}) }
                 else { json!({"device_id": DEVICE, "nickname": "Yard", "model": "HsAKDocC", "pver": 0, "public_key": b64(camera.as_bytes())}) },
-                {"device_id": 5, "nickname": "First", "type": 1, "public_key": ""}]}) }
+                {"device_id": 5, "nickname": "First", "type": 1, "public_key": "", "device_account": "keeper", "device_password": w.listed.clone().unwrap_or_else(|| b64(b"gate-key-1")), "ver": 1, "rand_key": ""}]}) }
             "/device/renew-public-key" if w.moved => json!({"result": -1, "error_code": 10008}),
             "/device/renew-public-key" => {
                 assert_eq!((&q["accesstoken"], &q["deviceid"]), (&json!(token_after(w.logins)), &json!(DEVICE)));
@@ -838,12 +900,14 @@ mod tests {
         cloud.reset();
         assert!(cloud.sign_in("me@example.org", "wrong", true).unwrap_err().text.contains("10003"));
         cloud.sign_in(" me@example.org ", "right", true).unwrap();
-        // The only camera that can be reached this way is chosen. The page never sees the token.
+        // With two cameras the user has to choose. The page never sees the token.
+        assert!(!cloud.ready() && cloud.status()["chosen"].is_null());
+        cloud.choose(Some(DEVICE)).unwrap();
         let status = cloud.status();
         assert!(cloud.ready() && status["chosen"] == DEVICE && status["account"] == "me•••@example.org" && !status.to_string().contains(TOKEN));
         let kept = std::fs::read_to_string(dir.join("v380.json")).unwrap();
-        assert!(kept.contains(TOKEN) && !kept.contains("right") && !kept.contains(&wrap("right")) && !kept.contains("me@example"));
-        assert!(cloud.choose(Some(5)).is_err() && cloud.choose(Some(99)).is_err());
+        assert!(kept.contains(TOKEN) && !kept.contains("gate-key-1") && !kept.contains(&b64(b"gate-key-1")) && !kept.contains("right") && !kept.contains(&wrap("right")) && !kept.contains("me@example"));
+        assert!(cloud.choose(Some(99)).is_err());
         cloud.use_camera("other");
         assert!(!cloud.ready());
         cloud.use_camera("main");
@@ -875,8 +939,8 @@ mod tests {
         assert!(cloud.state().saved["devices"][0]["key"].is_null() && cloud.ready());
         cloud.line(SETTINGS).unwrap();
         assert!(cloud.state().saved["devices"][0]["key"].is_string());
-        let old: Vec<bool> = cloud.status()["devices"].as_array().unwrap().iter().map(|d| d["usable"] == true).collect();
-        assert_eq!(old, [true, false]);
+        let old: Vec<bool> = cloud.status()["devices"].as_array().unwrap().iter().map(|d| d["old"] == true).collect();
+        assert_eq!(old, [false, true]);
         world.lock().unwrap().newer = false;
         cloud.refresh().unwrap();
         cloud.reset();
@@ -903,7 +967,7 @@ mod tests {
         cloud.steer.turn(-1., 0.2);
         cloud.steer.stop();
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1200)); late.store(true, Ordering::Relaxed) });
-        v380::play(cloud.line(LIVE).unwrap(), 2, &stop, &mut seen, &cloud.steer).unwrap();
+        cloud.watch().unwrap().play(2, &stop, &mut seen, &cloud.steer).unwrap();
         let _ = &seen.stop;
         let shown: Vec<u32> = seen.pictures.iter().map(|p| p.1 / 66 / 90).collect();
         assert!(shown.starts_with(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 22, 23]), "{shown:?}");
@@ -911,7 +975,7 @@ mod tests {
         assert!(seen.sound > 25 && seen.size == crate::mp4::size(&SPS).unwrap(), "{} {:?}", seen.sound, seen.size);
         let turns: Vec<Value> = world.lock().unwrap().seen.iter().filter(|m| m["method_id"] == 0x30308).map(|m| m["params"].clone()).collect();
         assert_eq!(turns, [json!({"daid": 0x60200, "vsbmp": 1, "no_rsp": true, "in": {"op": 3, "cnt": 1}})], "a tap turns once");
-        assert_eq!(v380::sample(cloud.line(LIVE).unwrap(), Duration::from_secs(3)).unwrap(), (seen.size.0, seen.size.1, true));
+        assert_eq!(v380::sample(cloud.watch().unwrap(), Duration::from_secs(3)).unwrap(), (seen.size.0, seen.size.1, true));
 
         std::thread::sleep(Duration::from_millis(100));
         assert!(world.lock().unwrap().seen.contains(&json!("goodbye")), "the camera is told when a viewer leaves");
@@ -920,7 +984,7 @@ mod tests {
         cloud.set_on(false).unwrap();
         assert!(!cloud.ready());
         cloud.set_server(true, false);
-        assert!(!cloud.ready() && cloud.start_viewing().unwrap() && cloud.ready() && cloud.view(5).is_err());
+        assert!(!cloud.ready() && cloud.start_viewing().unwrap() && cloud.ready() && cloud.view(6).is_err());
         assert_eq!(cloud.viewing().unwrap(), (DEVICE as u64, "Yard".into(), Some("main".into())));
         cloud.refresh().unwrap();
         cloud.set_on(true).unwrap();
@@ -948,6 +1012,41 @@ mod tests {
         assert!(!cloud.ready() && !std::fs::read_to_string(dir.join("v380.json")).unwrap().contains(TOKEN));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    #[cfg(windows)]         // its password is only kept where the system can seal it
+    fn first_cameras() {
+        let (port, world) = world();
+        let dir = folder();
+        let cloud = Cloud::load(&dir, Servers::pretend(port));
+        cloud.use_camera("main");
+        cloud.sign_in("me@example.org", "right", false).unwrap();
+        cloud.choose(Some(5)).unwrap();
+        assert!(cloud.ready() && cloud.entry_of("main").is_some() && cloud.entry_of("other").is_none());
+        assert!(!cloud.status().to_string().contains("gate"), "the page never sees the camera's password");
+        let old = world.lock().unwrap().old.clone();
+        assert_eq!(v380::sample(cloud.watch().unwrap(), Duration::from_secs(5)).unwrap().0, crate::mp4::size(&SPS).unwrap().0);
+        assert!(cloud.watch_to(5).is_ok());
+        assert_eq!(cloud.line(SETTINGS).err().unwrap().text, TOO_OLD);
+        assert!(cloud.watch().is_ok(), "asking for settings does not stop the video");
+        // The password was changed: CamViewer reads the list again and gets in.
+        old.lock().unwrap().password = "gate-key-2".into();
+        world.lock().unwrap().listed = Some(b64(b"gate-key-2"));
+        let before = old.lock().unwrap().logins;
+        assert!(cloud.watch().is_ok());
+        assert_eq!(old.lock().unwrap().logins, before + 2);
+        // V380 does not know the new one: one try, a clear message, and no more tries for a while.
+        old.lock().unwrap().password = "gate-key-3".into();
+        assert!(cloud.watch().err().unwrap().text.contains("did not accept the password"));
+        assert!(cloud.watch().is_err());
+        assert_eq!(old.lock().unwrap().logins, before + 3);
+        // Relays at addresses in this network are not called.
+        let mut strict = Servers::pretend(port);
+        strict.anywhere = false;
+        let careful = Cloud::load(&dir, strict);
+        careful.use_camera("main");
+        assert!(careful.ready() && careful.watch().is_err() && old.lock().unwrap().logins == before + 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// Pretend servers in front of the real camera on this network, to look at the app itself:
     /// CAMVIEWER_REAL=<config.json> cargo test --lib serve_real -- --ignored --nocapture
     #[test]
@@ -956,6 +1055,23 @@ mod tests {
         let c: Value = serde_json::from_slice(&std::fs::read(std::env::var("CAMVIEWER_REAL").unwrap()).unwrap()).unwrap();
         let (port, world) = world();
         world.lock().unwrap().real = Some((c["ip"].as_str().unwrap().into(), c["lan_password"].as_str().unwrap().into()));
+        println!("CAMVIEWER_V380={port}");
+        std::thread::sleep(Duration::from_secs(900));
+    }
+    /// A pretend older camera for looking at the app. The film is a file of frames, each after its length (4 bytes, little-endian):
+    /// CAMVIEWER_FILM=<file> cargo test --lib serve_old -- --ignored --nocapture
+    #[test]
+    #[ignore = "runs until stopped"]
+    fn serve_old() {
+        let (port, world) = world();
+        let data = std::fs::read(std::env::var("CAMVIEWER_FILM").unwrap()).unwrap();
+        let (mut film, mut rest) = (vec![], &data[..]);
+        while let Some((size, more)) = rest.split_first_chunk::<4>() {
+            let size = u32::from_le_bytes(*size) as usize;
+            film.push(more[..size].to_vec());
+            rest = &more[size..];
+        }
+        world.lock().unwrap().old.lock().unwrap().film = film;
         println!("CAMVIEWER_V380={port}");
         std::thread::sleep(Duration::from_secs(900));
     }

@@ -7,6 +7,7 @@ pub mod link;
 pub mod live;
 pub mod motion;
 pub mod mp4;
+pub mod old;
 pub mod onvif;
 pub mod replay;
 pub mod rtsp;
