@@ -39,6 +39,7 @@ mod loader {
 mod window {
     use camviewer::app::App;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
     use tao::event::{Event, WindowEvent};
     use camviewer::util::*;
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -162,25 +163,41 @@ mod window {
         }
     }
 
+    const REST: Duration = Duration::from_millis(700);
     const SMALLEST: LogicalSize<f64> = LogicalSize::new(360., 480.);
     type Place = (tao::dpi::PhysicalPosition<i32>, tao::dpi::PhysicalSize<u32>, bool);
 
-    /// Picture in picture: a small window without a frame, above all others, in the corner of the same screen.
-    fn shrink(window: &Window) -> Place {
-        use windows::Win32::{Foundation::HWND, Graphics::Gdi::*};
+    /// Picture in picture: a small window without a frame, above all others. It opens where it was left last time,
+    /// or in the corner of the same screen when there is no such place or its screen is gone.
+    fn shrink(window: &Window, last: Option<[i32; 4]>) -> Place {
+        use windows::Win32::{Foundation::{HWND, POINT}, Graphics::Gdi::*};
         let maximized = window.is_maximized();
         if maximized { window.set_maximized(false) }
         let before = (window.outer_position().unwrap_or_default(), window.inner_size(), maximized);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let found = unsafe { GetMonitorInfoW(MonitorFromWindow(HWND(window.hwnd() as _), MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool();
+        let (screen, here) = unsafe {
+            let there = last.map(|[x, y, w, h]| MonitorFromPoint(POINT { x: x + w / 2, y: y + h / 2 }, MONITOR_DEFAULTTONULL)).filter(|m| !m.is_invalid());
+            (there.unwrap_or_else(|| MonitorFromWindow(HWND(window.hwnd() as _), MONITOR_DEFAULTTONEAREST)), there.is_some())
+        };
+        let found = unsafe { GetMonitorInfoW(screen, &mut info) }.as_bool();
         let scale = window.scale_factor();
-        let (w, h, gap) = ((400. * scale) as i32, (225. * scale) as i32, (16. * scale) as i32);
+        let gap = (16. * scale) as i32;
+        let (mut w, mut h) = last.map_or(((400. * scale) as i32, (225. * scale) as i32), |p| (p[2], p[3]));
+        if found { (w, h) = (w.min(info.rcWork.right - info.rcWork.left), h.min(info.rcWork.bottom - info.rcWork.top)) }
         window.set_decorations(false);
         window.set_always_on_top(true);
         window.set_min_inner_size(Some(LogicalSize::new(200., 112.)));
+        // Move first: a screen with another scale would change the size afterwards.
+        if let (true, Some([x, y, ..])) = (here, last) { window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y)) }
         window.set_inner_size(tao::dpi::PhysicalSize::new(w, h));
-        if found { window.set_outer_position(tao::dpi::PhysicalPosition::new(info.rcWork.right - w - gap, info.rcWork.bottom - h - gap)) }
+        if found && !here { window.set_outer_position(tao::dpi::PhysicalPosition::new(info.rcWork.right - w - gap, info.rcWork.bottom - h - gap)) }
         before
+    }
+    /// The small window's place, as `shrink` takes it.
+    fn pip_place(window: &Window) -> Option<[i32; 4]> {
+        if minimized(window) { return None }
+        let (at, size) = (window.outer_position().ok()?, window.inner_size());
+        Some([at.x, at.y, size.width as i32, size.height as i32])
     }
     fn restore(window: &Window, (position, size, maximized): Place) {
         window.set_always_on_top(false);
@@ -253,21 +270,33 @@ mod window {
             window.set_visible(true);
         }
         let mut before = None;
+        let mut opened = None;                              // the small window's place when it opened
+        let mut moved: Option<Instant> = None;              // it was moved or resized since, last at this time
         events.run(move |event, _, flow| {
-            *flow = ControlFlow::Wait;
             let mut quit = false;
+            // Keep the place once the window rests, and at once when it is about to go.
+            let leaving = match &event {
+                Event::UserEvent(m) => matches!(m.as_str(), "pip-off" | "show" | "quit"),
+                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => true,
+                _ => false,
+            };
+            if before.is_some() && moved.is_some_and(|t| leaving || t.elapsed() >= REST) {
+                moved = None;
+                if let Some(p) = pip_place(&window).filter(|p| Some(*p) != opened) { app.keep_pip_place(p); opened = None }
+            }
             match event {
                 Event::UserEvent(said) => match said.as_str() {
                     "fullscreen" => window.set_fullscreen(Some(Fullscreen::Borderless(None))),
                     "window" => window.set_fullscreen(None),
-                    "pip-on" => if before.is_none() { before = Some(shrink(&window)) },
+                    "pip-on" => if before.is_none() { before = Some(shrink(&window, app.pip_place())); (opened, moved) = (pip_place(&window), None) },
                     "auto-pip" if before.is_none() && minimized(&window) && app.pip_on_minimize() => {
                         if let Some(page) = &view {
                             // Restore first so shrink saves the actual window bounds.
                             use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
                             unsafe { let _ = ShowWindow(HWND(window.hwnd() as _), SW_RESTORE); }
                             let _ = page.evaluate_script("window.desktopPip?.(true)");
-                            before = Some(shrink(&window));
+                            before = Some(shrink(&window, app.pip_place()));
+                            (opened, moved) = (pip_place(&window), None);
                         }
                     }
                     "pip-off" => if let Some(b) = before.take() { restore(&window, b) },
@@ -290,6 +319,7 @@ mod window {
                     "quit" => quit = true,
                     _ => {}
                 },
+                Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Moved(_), .. } if before.is_some() => moved = Some(Instant::now()),
                 Event::WindowEvent { event: WindowEvent::Resized(_), .. }
                     if view.is_some() && before.is_none() && minimized(&window) && app.pip_on_minimize() => {
                     // Defer until Windows has finished processing the minimize command.
@@ -311,6 +341,7 @@ mod window {
                 }
                 _ => {}
             }
+            *flow = match moved.filter(|_| before.is_some()) { Some(t) => ControlFlow::WaitUntil(t + REST), None => ControlFlow::Wait };
             if quit {
                 window.set_visible(false);
                 if let Some(t) = &tray { t.remove() }

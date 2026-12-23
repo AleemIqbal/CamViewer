@@ -209,6 +209,16 @@ impl App {
     pub fn pip_on_minimize(&self) -> bool {
         self.config().get("pip_on_minimize").and_then(Value::as_bool).unwrap_or(false)
     }
+    /// Where the small picture-in-picture window was left: x, y, width and height in screen pixels.
+    pub fn pip_place(&self) -> Option<[i32; 4]> {
+        let c = self.config();
+        let v: Vec<i32> = c.get("pip_place")?.as_array()?.iter().filter_map(|n| n.as_i64()?.try_into().ok()).collect();
+        v.try_into().ok().filter(|p: &[i32; 4]| p[2] > 0 && p[3] > 0)
+    }
+    pub fn keep_pip_place(&self, place: [i32; 4]) {
+        let mut c = self.config();
+        if c.insert("pip_place".into(), json!(place)) != Some(json!(place)) { let _ = self.save(&c); }
+    }
     /// The window closed while the app stays. True the first time, when the user should be told.
     pub fn window_closed(&self) -> bool {
         self.speaker.stop_any();
@@ -1034,6 +1044,14 @@ mod tests {
         assert!(app.background()["background"].is_null() && app.command("/api/app", &json!({"keep_running": false})).is_err());
         app.desktop(|_| Ok(()));
         assert!(app.keeps_running() && app.background()["background"]["start_with_windows"] == true);
+        assert_eq!(app.pip_place(), None);
+        app.keep_pip_place([-1200, 40, 640, 360]);
+        assert_eq!(app.pip_place(), Some([-1200, 40, 640, 360]));
+        assert!(fs::read_to_string(app.dir.join("config.json")).unwrap().contains("pip_place"));
+        for odd in [json!([1, 2, 3]), json!([0, 0, 0, 0]), json!("x"), json!([0, 0, 5_000_000_000u64, 9])] {
+            app.config().insert("pip_place".into(), odd);
+            assert_eq!(app.pip_place(), None);
+        }
         assert!(!app.pip_on_minimize());
         app.command("/api/app", &json!({"pip_on_minimize":true})).unwrap();
         assert!(app.pip_on_minimize());

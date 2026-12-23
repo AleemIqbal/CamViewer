@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "camviewer"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
