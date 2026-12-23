@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! The Windows window.
+//! The Windows window. The Mac's is in mac.rs.
 #[cfg(windows)]
 fn main() {
     if let Err(e) = window::run() {
@@ -7,7 +7,13 @@ fn main() {
         unsafe { MessageBoxW(None, &HSTRING::from(format!("CamViewer could not start.\n\n{e}")), w!("CamViewer"), MB_ICONERROR); }
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+fn main() {
+    if let Err(e) = mac::run() { mac::ask("CamViewer could not start.", &e.to_string(), &["OK"]); }
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {}
 
 /// The web view's loader travels inside this program, so there is a single file to keep.

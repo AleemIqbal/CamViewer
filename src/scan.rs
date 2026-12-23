@@ -46,7 +46,7 @@ fn networks(all: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
     out.truncate(4);
     out
 }
-#[cfg(target_os = "android")]
+#[cfg(unix)]
 fn interfaces() -> Vec<Ipv4Addr> {
     let mut out = vec![];
     unsafe {
@@ -73,8 +73,6 @@ fn interfaces() -> Vec<Ipv4Addr> {
     if unsafe { GetIpAddrTable(table.as_mut_ptr(), &mut size, 0) } != 0 { return vec![] }
     table[1..].chunks_exact(6).take(table[0] as usize).map(|row| Ipv4Addr::from(row[0].to_ne_bytes())).collect()
 }
-#[cfg(not(any(windows, target_os = "android")))]
-fn interfaces() -> Vec<Ipv4Addr> { vec![] }
 
 /// Which of `ports` answer at these addresses.
 fn sweep(hosts: &[Ipv4Addr], ports: &[u16]) -> Vec<(Ipv4Addr, u16)> {
