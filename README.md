@@ -1,8 +1,8 @@
 <p align="center"><img src="assets/icon192.png" width="120" alt="CamViewer app icon"></p>
 
 <h1 align="center">CamViewer - V380 Alternative</h1>
-<p align="center">V380 &amp; ONVIF camera viewer for Windows and Android</p>
-<p align="center"><img src="https://img.shields.io/badge/Windows-Android-E7AD55" alt="Windows and Android"> <img src="https://img.shields.io/badge/V380-ONVIF-292929" alt="V380 and ONVIF"></p>
+<p align="center">V380 &amp; ONVIF camera viewer for Windows, Mac and Android</p>
+<p align="center"><img src="https://img.shields.io/badge/Windows-Mac%20%7C%20Android-E7AD55" alt="Windows, Mac and Android"> <img src="https://img.shields.io/badge/V380-ONVIF-292929" alt="V380 and ONVIF"></p>
 
 ## Features
 
@@ -21,15 +21,15 @@ Local viewing · PC pairing · V380 cloud playback · Camera grid
 ## How it works
 
 
-CamViewer is a Windows and Android camera viewer for V380 and ONVIF cameras. It supports local viewing, PC pairing, cloud playback and a camera grid.
+CamViewer is a Windows, Mac and Android camera viewer for V380 and ONVIF cameras. It supports local viewing, PC pairing, cloud playback and a camera grid.
 
-One engine (`src/`) and interface (`ui/`) for both apps. It talks only to the camera on your own network, unless you set up one of the two routes in PC Pair and V380 Servers.
+One engine (`src/`) and interface (`ui/`) for all apps. It talks only to the camera on your own network, unless you set up one of the two routes in PC Pair and V380 Servers.
 
 The Server button next to the camera name picks the route: Local Network (the default: this network first, then the routes you allowed), PC Pair (only through the home PC) or V380 Servers (only through V380, with the camera list of the V380 account). It is saved as `server` in `config.json`.
 
-The home PC route (`src/link.rs`) lets a paired phone or laptop reach the saved cameras through the Windows app at home. Devices pair once with a code, find each other by public key through the servers of the open-source iroh project (n0.computer), and encrypt everything end to end. If no direct path works, an iroh relay passes the encrypted data on. No V380 server is involved. The pairing is kept in `link.json`, which holds this device's private key: do not share it.
+The home PC route (`src/link.rs`) lets a paired phone or laptop reach the saved cameras through the Windows or Mac app at home. Devices pair once with a code, find each other by public key through the servers of the open-source iroh project (n0.computer), and encrypt everything end to end. If no direct path works, an iroh relay passes the encrypted data on. No V380 server is involved. The pairing is kept in `link.json`, which holds this device's private key: do not share it.
 
-The V380 route (`src/cloud.rs`) is off until you sign in to V380 in the app. With Local Network picked it is used only when the camera answers neither on this network nor through the home PC, and CamViewer leaves it again once either one works. V380's servers then see when you connect and to which camera. The password goes to V380 over HTTPS. If you tick Remember, the email and password are kept in `v380.json`, encrypted (`src/vault.rs`) for your Windows account (DPAPI) or with a key in the phone's key store, and CamViewer signs in again by itself, at most once in five minutes, when V380 ends the session. V380 offers no HTTPS for the key exchange and call steps, so the access token can be read on the network in use. Video, sound and commands are encrypted with a key agreed with the camera, but the camera's public key comes from V380's list, so V380 has to be trusted for that. The token and camera list are kept in `v380.json`: do not share it. Old-platform cameras take another way, described below; the newest (`pver` 5) may refuse this route. Pan and tilt, settings, Speak and Alarm use V380's own commands on this route; the Home button and other ONVIF controls do not work on it, and the picture is the small one because the relays are slow. CamViewer renews the camera's public key when the camera has changed it. The phone widget does not use this route.
+The V380 route (`src/cloud.rs`) is off until you sign in to V380 in the app. With Local Network picked it is used only when the camera answers neither on this network nor through the home PC, and CamViewer leaves it again once either one works. V380's servers then see when you connect and to which camera. The password goes to V380 over HTTPS. If you tick Remember, the email and password are kept in `v380.json`, encrypted (`src/vault.rs`) for your Windows account (DPAPI) or with a key in the Mac's Keychain or the phone's key store, and CamViewer signs in again by itself, at most once in five minutes, when V380 ends the session. V380 offers no HTTPS for the key exchange and call steps, so the access token can be read on the network in use. Video, sound and commands are encrypted with a key agreed with the camera, but the camera's public key comes from V380's list, so V380 has to be trusted for that. The token and camera list are kept in `v380.json`: do not share it. Old-platform cameras take another way, described below; the newest (`pver` 5) may refuse this route. Pan and tilt, settings, Speak and Alarm use V380's own commands on this route; the Home button and other ONVIF controls do not work on it, and the picture is the small one because the relays are slow. CamViewer renews the camera's public key when the camera has changed it. The phone widget does not use this route.
 
 Cloud videos (`src/replay.rs`, Playback, V380 cloud) lists and plays what the cameras saved on V380's cloud. V380 serves these over plain HTTP, so the access token and the videos can be read on the way. The last 40 watched are kept in `cloud-videos/`; Save to this device copies one into `recordings/`.
 
@@ -39,21 +39,24 @@ V380's servers reach every camera of platform type 2 and up. Its own app does th
 
 Older cameras (`src/old.rs`, platform type 0 and 1) speak V380's earlier protocols. Away from home, `dispa1.av380.net:8000` names relays, CamViewer signs in to the camera there (port 8089, else 8800) and asks the same relay for the video, always on port 8800. If the relay gives none, it looks for the camera on this network. At home the camera itself answers on port 8800. When none of those relays has the camera, CamViewer asks the server V380's list names for the camera's region (`sub_server`), then V380's other lookup, then looks for the camera on this network. The login comes from V380's list, including cameras other people share with the account (`data_share`). If the camera's V380 number, username and password are entered in Settings, Connection, those are tried first. V380's camera list includes each older camera's username and password: CamViewer keeps them in `v380.json`, encrypted like the V380 login, and never shows them. They get video, sound (PCM and ADPCM) and pan and tilt; settings, Speak and Alarm are not available. V380 protects these cameras poorly: the password crosses the internet wrapped with a key that travels next to it, and the video is unencrypted on early firmware and readable by V380's relays on all of it. The dispatch and relay sign-in were checked against V380's servers with an unused camera number, the rest against pretend cameras (`cargo test --lib old::`). One real older camera, with H.265 video, has been seen working through the V380 server setting.
 
-V380's own routes play H.264 and H.265 (`src/mp4.rs`) without re-encoding; over RTSP only H.264 works. H.265 needs a device that can decode it: on Windows that takes "HEVC Video Extensions" from the Microsoft Store, on Android a phone whose WebView supports it.
+V380's own routes play H.264 and H.265 (`src/mp4.rs`) without re-encoding; over RTSP only H.264 works. H.265 needs a device that can decode it: on Windows that takes "HEVC Video Extensions" from the Microsoft Store, on Android a phone whose WebView supports it. Macs play it without anything extra.
 
 Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Only the camera in view records motion clips.
 
-The Windows app stays next to the clock after its window closes, and starts with Windows (`--background`, `src/startup.rs`). Both can be turned off in Settings, App, and are kept as `keep_running` and `start_with_windows` in `config.json`. The Android app lock (`MainActivity.java`) lets the phone check the fingerprint, face or screen lock; CamViewer stores no PIN.
+The Windows app stays next to the clock after its window closes, and starts with Windows (`--background`, `src/startup.rs`). Both can be turned off in Settings, App, and are kept as `keep_running` and `start_with_windows` in `config.json`. The Mac app (`src/mac.rs`, `src/startup_mac.rs`) does the same from the menu bar at the top of the screen, and opens at login through `~/Library/LaunchAgents/com.camviewer.app.plist`. It keeps its settings and recordings in `~/Library/Application Support/CamViewer`. The Android app lock (`MainActivity.java`) lets the phone check the fingerprint, face or screen lock; CamViewer stores no PIN.
 
 For checks, debug builds act as if the camera is on another network with `CAMVIEWER_AWAY=1`, or `CAMVIEWER_AWAY=relay` to allow only a relay. `CAMVIEWER_V380=<port>` sends the V380 route to pretend servers on this device; the `serve_real` test in `src/cloud.rs` runs them in front of a real camera. The `real_route` test runs the route against V380's real servers with the saved sign-in.
 
-Build from this folder in Git Bash:
+Build from this folder in Git Bash on Windows, or in Terminal on a Mac:
 
 - Tests: `source tools/env.sh && cargo test --lib && node test_audio.cjs`
 - Windows: `source tools/env.sh && cargo build --release` gives `target/release/CamViewer.exe`
+- Mac (on a Mac): `bash build-mac.sh` gives `target/mac/CamViewer.dmg`, for Intel and Apple Silicon and macOS 12 or later
 - Android: `bash build-android.sh` gives `target/apk/CamViewer.apk`
 
-Local builds need Rust (GNU toolchain), the Android tools in `~/android-sdk`, and a JDK.
+Local builds on Windows need Rust (GNU toolchain), the Android tools in `~/android-sdk`, and a JDK. On a Mac they need Rust from rustup.rs with the targets of the build script, Xcode's command line tools, and for Android the SDK and NDK of Android Studio and JDK 21.
+
+The Mac app is not signed with an Apple developer certificate, so on another Mac the first start is refused: allow it in System Settings, Privacy & Security, Open Anyway. `SIGN="Developer ID Application: ..." bash build-mac.sh` signs it with a certificate.
 
 Keep `android/signing.keystore` and `android/signing.pass` private and backed up. Phones accept an update only when it is signed with the same key.
 
