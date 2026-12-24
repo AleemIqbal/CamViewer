@@ -1,0 +1,37 @@
+name: macOS build for PR #1
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'AleemIqbal/CamViewer' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out CamViewer PR #1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # PR #1 head at the time this workflow was prepared.
+          ref: dcedd011680071c2cd0fb7fd2e2f1bb1b6735950
+          persist-credentials: false
+
+      - name: Add Rust targets for Intel and Apple Silicon
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Build the macOS disk image
+        shell: bash
+        env:
+          SIGN: ''
+        run: bash build-mac.sh
+
+      - name: Upload unsigned macOS disk image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CamViewer-macOS-PR-1-unsigned
+          path: target/mac/CamViewer.dmg
+          if-no-files-found: error
+          compression-level: 0
