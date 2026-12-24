@@ -1020,7 +1020,7 @@ mod tests {
         cloud.reset();
 
         // V380 ended the sign-in: CamViewer signs in again and connects.
-        if cfg!(windows) {
+        if crate::DESKTOP {
             world.lock().unwrap().ended = true;
             cloud.line(SETTINGS).unwrap();
             assert_eq!(world.lock().unwrap().logins, 2);
@@ -1087,7 +1087,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    #[cfg(windows)]         // its password is only kept where the system can seal it
+    #[cfg(any(windows, target_os = "macos"))]         // its password is only kept where the system can seal it
     fn first_cameras() {
         let (port, world) = world();
         let dir = folder();
@@ -1245,7 +1245,7 @@ mod tests {
         let (port, world) = world();
         let cloud = Cloud::load(&dir, Servers::pretend(port));
         assert!(cloud.days(DEVICE).is_err());
-        cloud.sign_in("me@example.org", "right", cfg!(windows)).unwrap();
+        cloud.sign_in("me@example.org", "right", crate::DESKTOP).unwrap();
         let file = std::fs::read_to_string(dir.join("v380.json")).unwrap();
         assert!(!file.contains("me@example.org") && !file.contains("right"), "the login is not readable");
         assert_eq!(cloud.days(DEVICE).unwrap(), ["2026-12-22", "2026-12-21"]);
@@ -1264,11 +1264,11 @@ mod tests {
         cloud.refresh().unwrap();
         assert_eq!((cloud.name_of(DEVICE).as_deref(), cloud.name_of(5).as_deref()), (Some("Yard"), Some("First")));
         cloud.sign_out().unwrap();
-        cloud.sign_in("me@example.org", "right", cfg!(windows)).unwrap();
+        cloud.sign_in("me@example.org", "right", crate::DESKTOP).unwrap();
         assert_eq!((cloud.user().unwrap(), cloud.name_of(DEVICE).is_some(), cloud.name_of(5)), (1, true, None));
         world.lock().unwrap().unlisted = false;
         cloud.refresh().unwrap();
-        if cfg!(windows) {
+        if crate::DESKTOP {
             // V380 ends the sign-in: once it signs in again by itself, but not over and over.
             let before = world.lock().unwrap().logins;
             world.lock().unwrap().ended = true;

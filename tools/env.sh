@@ -1,4 +1,13 @@
 # Tools for building CamViewer. Use: source tools/env.sh
+if [ "$(uname)" = Darwin ]; then
+  # On a Mac: Rust from rustup, and the Android tools where Android Studio puts them.
+  export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=12.0
+  SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+  NDK_BIN="$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/darwin-x86_64/bin 2>/dev/null | sort -V | tail -1)"
+  export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang" CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang" CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang"
+  export AR_aarch64_linux_android="$NDK_BIN/llvm-ar" AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar" AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
+  return 0
+fi
 NDK_BIN="$HOME/android-sdk/ndk/android-ndk-r28c/toolchains/llvm/prebuilt/windows-x86_64/bin"
 RUST_LIB="$HOME/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin"
 export CAMVIEWER_CLANG="$(cygpath -m "$NDK_BIN/clang.exe")"

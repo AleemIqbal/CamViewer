@@ -111,7 +111,18 @@ fn tidy(name: &str) -> String {
     let n: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
     if n.trim().is_empty() { "Unnamed device".into() } else { n.trim().into() }
 }
+#[cfg(not(target_os = "macos"))]
 pub fn device_name() -> String { tidy(&std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Phone".into())) }
+/// The name the user gave this Mac, as other devices on the network see it.
+#[cfg(target_os = "macos")]
+pub fn device_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let said = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok();
+        let name = said.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|n| !n.is_empty());
+        tidy(&name.unwrap_or_else(|| "Mac".into()))
+    }).clone()
+}
 
 async fn send(to: &mut SendStream, message: &Value) -> Res<()> {
     let data = message.to_string().into_bytes();
@@ -204,7 +215,7 @@ impl Link {
         });
     }
     pub fn set_host(self: &Arc<Self>, on: bool) -> Res<()> {
-        if self.home.get().is_none() { return Err(bad("Only the Windows app can do this.")) }
+        if self.home.get().is_none() { return Err(bad("Only the Windows or Mac app can do this.")) }
         let was = self.state().saved["host"] == true;
         self.change(|v| v["host"] = json!(on))?;
         if on && !was { self.listen() }

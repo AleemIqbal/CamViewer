@@ -971,7 +971,7 @@ $("#fsBtn").onclick = () => {
 };
 
 // ---------- picture in picture ----------
-// The Windows and Android apps shrink their own window. A browser floats the video instead.
+// The Windows, Mac and Android apps shrink their own window. A browser floats the video instead.
 const pip = on => {
   if (on) { document.querySelectorAll("dialog[open]").forEach(d => d.close()); location.hash = "#live"; }
   document.body.classList.toggle("pip",on);
@@ -996,7 +996,7 @@ if (window.ipc) {
   const edge = e => (e.clientY<9 ? "n" : e.clientY>innerHeight-9 ? "s" : "")+(e.clientX<9 ? "w" : e.clientX>innerWidth-9 ? "e" : "");
   const box = $("#video"), small = () => document.body.classList.contains("pip");
   box.addEventListener("pointermove",e => { box.style.cursor = small() && edge(e) ? edge(e)+"-resize" : ""; });
-  // Windows takes over each press, so the page never sees its release: use mousedown and time double clicks here.
+  // The system takes over each press, so the page never sees its release: use mousedown and time double clicks here.
   let last = {at:0,x:0,y:0};
   $("#pipBack").addEventListener("mousedown",e => { if (!e.button) leavePip(); });
   for (const type of ["pointerdown","dblclick"]) box.addEventListener(type,e => { if (small() && !e.target.closest("button")) e.stopPropagation(); },true);
@@ -1010,7 +1010,7 @@ if (window.ipc) {
   document.addEventListener("keydown",e => { if (e.key==="Escape" && small()) leavePip(); });
 }
 
-// Only the Windows app has this bridge.
+// Only the Windows and Mac apps have this bridge.
 if (window.ipc) {
   $("#openChrome").hidden = false;
   $("#openChrome").onclick = () => { window.ipc.postMessage("chrome"); toast("Opening in Chrome. Keep CamViewer open while you use it."); };

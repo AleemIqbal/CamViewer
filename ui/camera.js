@@ -483,6 +483,7 @@ const SECTIONS = {
       b => confirm("Restart the camera now?") && attempt(b,() => act("reboot"),null,"Camera is restarting"),{className:"danger"}))]],
 };
 // Settings of CamViewer itself. They work without the camera.
+const mac = /Macintosh/.test(navigator.userAgent);
 let background = null;
 function appSwitch(title,hint,on,change) {
   const input = el("input",{type:"checkbox",className:"switch",checked:on});
@@ -495,9 +496,9 @@ function appSettings() {
   if (background) out.push(group("In the background",
     appSwitch("Picture-in-picture on minimize","Minimize CamViewer to keep the live camera above other windows. Press Esc to return.",background.pip_on_minimize===true,
       async on => { ({background} = await api("/api/app",{pip_on_minimize:on})); }),
-    appSwitch("Keep running after closing","CamViewer stays next to the clock and goes on recording. To quit, right-click its icon",background.keep_running,
+    appSwitch("Keep running after closing",mac ? "CamViewer stays in the menu bar and goes on recording. To quit, click its icon there" : "CamViewer stays next to the clock and goes on recording. To quit, right-click its icon",background.keep_running,
       async on => { ({background} = await api("/api/app",{keep_running:on})); }),
-    appSwitch("Start with Windows","Opens quietly in the background when you sign in",background.start_with_windows,
+    appSwitch(mac ? "Open at login" : "Start with Windows","Opens quietly in the background when you sign in",background.start_with_windows,
       async on => { ({background} = await api("/api/app",{start_with_windows:on})); }),
     motionSwitch(),
     ...(motion.on ? [] : [small("Motion clips are off, so nothing is recorded in the background.")])));

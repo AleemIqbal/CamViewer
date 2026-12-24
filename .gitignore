@@ -33,3 +33,6 @@ snap_*.jpg
 *.mov
 *.avi
 *.mkv
+
+# Finder's own files on a Mac
+.DS_Store

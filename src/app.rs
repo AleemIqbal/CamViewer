@@ -126,7 +126,7 @@ pub struct App {
     key: String, port: u16, active: AtomicBool, link: Arc<Link>, cloud: Arc<Cloud>,
     /// Extra cameras the grid shows, each with the number of grids that show it.
     extras: Mutex<HashMap<String, (Arc<Live>, usize)>>,
-    /// Makes CamViewer start with Windows, or stops it. Only the Windows window sets this.
+    /// Makes CamViewer start with the computer, or stops it. Only the Windows and Mac windows set this.
     startup: OnceLock<fn(bool) -> Res<()>>,
 }
 /// A camera in the grid. Without a source it is the one in view, which is connected already.
@@ -180,7 +180,7 @@ impl App {
             speaker: Default::default(), controls: Default::default(), connecting: Mutex::new(()), settings: Mutex::new(()),
             snapshot: Default::default(), key: hex(&random::<16>()), port, active: AtomicBool::new(true), link, cloud: cloud::open(dir),
             extras: Default::default(), startup: OnceLock::new() });
-        if cfg!(windows) { app.link.host(app.clone()) }
+        if crate::DESKTOP { app.link.host(app.clone()) }
         app.apply(&app.config());
         let me = app.clone();
         std::thread::spawn(move || me.match_v380());
@@ -196,9 +196,9 @@ impl App {
         if !on { self.speaker.stop_any() }
         self.live.pause(!on);
         // A phone in the background keeps no connections open. The home PC goes on serving its phones until it closes.
-        if !on && !cfg!(windows) { self.link.rest() }
+        if !on && !crate::DESKTOP { self.link.rest() }
     }
-    /// The Windows window is there: it can stay in the background and start with Windows.
+    /// The Windows or Mac window is there: it can stay in the background and start with the computer.
     pub fn desktop(&self, startup: fn(bool) -> Res<()>) {
         let _ = self.startup.set(startup);
         // Also writes the program's new place after it was moved.
@@ -698,7 +698,7 @@ impl App {
                 Ok(done)
             }
             "/api/app" => {
-                let startup = self.startup.get().ok_or_else(|| bad("This is a setting of the Windows app."))?;
+                let startup = self.startup.get().ok_or_else(|| bad("This is a setting of the desktop app."))?;
                 let mut new = self.config().clone();
                 for k in ["keep_running", "start_with_windows", "pip_on_minimize"] {
                     let Some(on) = b[k].as_bool() else { continue };

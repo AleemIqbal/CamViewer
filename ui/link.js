@@ -78,7 +78,7 @@ function draw(given) {
 // ---------- V380's servers: only after the user signs in ----------
 const cloud = $("#v380"), last = $("#v380Body");
 let v380 = null;
-const system = window.phone ? "this phone" : "your Windows account";
+const system = window.phone ? "this phone" : /Macintosh/.test(navigator.userAgent) ? "your Mac’s Keychain" : "your Windows account";
 const send = (path,body) => async () => { v380 = await api("/api/v380/"+path,body); drawV380(); };
 async function signedIn() {
   drawV380(); toast("Signed in to V380");
