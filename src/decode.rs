@@ -1,5 +1,15 @@
-//! The system's own H.264 or H.265 decoder, used only to look for movement. Gives small grey pictures.
+//! The system's own H.264 or H.265 decoder, used only to look for movement.
+use crate::person::{Colour, Picture};
 use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Want { Nothing, Small, Whole }
+/// A small grey picture, its width, and the whole one if wanted.
+pub struct View { pub small: Vec<u8>, pub columns: usize, pub whole: Option<Picture> }
+fn view(data: &[u8], width: usize, height: usize, stride: usize, rows: usize, colour: Colour, want: Want) -> View {
+    let whole = (want == Want::Whole).then(|| Picture { data: data.to_vec(), width, height, stride, rows, colour });
+    View { small: crate::motion::shrink(data, width, height, stride), columns: width / 8, whole }
+}
 
 #[cfg(windows)]
 mod system {
@@ -55,10 +65,10 @@ mod system {
             }
             unreachable!()
         }
-        pub fn decode(&mut self, data: &[u8], time: u64, wanted: bool) -> Result<Option<Vec<u8>>, String> {
-            unsafe { self.step(data, time, wanted) }.map_err(|e| format!("decoder stopped ({})", e.message()))
+        pub fn decode(&mut self, data: &[u8], time: u64, want: Want) -> Result<Option<View>, String> {
+            unsafe { self.step(data, time, want) }.map_err(|e| format!("decoder stopped ({})", e.message()))
         }
-        unsafe fn step(&mut self, data: &[u8], time: u64, wanted: bool) -> windows::core::Result<Option<Vec<u8>>> {
+        unsafe fn step(&mut self, data: &[u8], time: u64, want: Want) -> windows::core::Result<Option<View>> {
             let sample = MFCreateSample()?;
             let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
             let mut at = std::ptr::null_mut();
@@ -69,7 +79,7 @@ mod system {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime((time * 1000 / 9) as i64)?;
             self.mft.ProcessInput(0, &sample, 0)?;
-            let mut view = None;
+            let mut seen = None;
             loop {
                 let info = self.mft.GetOutputStreamInfo(0)?;
                 let target = MFCreateSample()?;
@@ -81,15 +91,15 @@ mod system {
                 drop(std::mem::ManuallyDrop::take(&mut out[0].pEvents));
                 match result {
                     Ok(()) => {}
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(view),
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(seen),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => { self.output()?; continue }
                     Err(e) => return Err(e),
                 }
-                let Some(done) = done.filter(|_| wanted) else { continue };
+                let Some(done) = done.filter(|_| want != Want::Nothing) else { continue };
                 let buffer = done.ConvertToContiguousBuffer()?;
                 let (mut at, mut size) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut at, None, Some(&mut size))?;
-                view = Some(crate::motion::shrink(std::slice::from_raw_parts(at, size as usize), self.width, self.height, self.stride));
+                seen = Some(view(std::slice::from_raw_parts(at, size as usize), self.width, self.height, self.stride, self.height, Colour::Pairs, want));
                 buffer.Unlock()?;
             }
         }
@@ -131,14 +141,14 @@ mod system {
             if libc::statvfs(path.as_ptr(), &mut s) == 0 { s.f_bavail as u64 * s.f_frsize as u64 } else { u64::MAX }
         }
     }
-    pub struct Decoder { codec: *mut c_void, width: usize, height: usize, stride: usize }
+    pub struct Decoder { codec: *mut c_void, width: usize, height: usize, stride: usize, rows: usize, colour: Colour }
     impl Decoder {
         pub fn new(width: u32, height: u32, hevc: bool) -> Result<Decoder, String> {
             let kind = if hevc { c"video/hevc" } else { c"video/avc" };
             unsafe {
                 let codec = AMediaCodec_createDecoderByType(kind.as_ptr());
                 if codec.is_null() { return Err("this phone's video decoder is unavailable".into()) }
-                let d = Decoder { codec, width: width as usize, height: height as usize, stride: width as usize };
+                let d = Decoder { codec, width: width as usize, height: height as usize, stride: width as usize, rows: height as usize, colour: Colour::None };
                 let f = AMediaFormat_new();
                 AMediaFormat_setString(f, c"mime".as_ptr(), kind.as_ptr());
                 for (k, v) in [(c"width", width as i32), (c"height", height as i32), (c"color-format", 0x7F42_0888)] { AMediaFormat_setInt32(f, k.as_ptr(), v) }
@@ -147,7 +157,7 @@ mod system {
                 if ok { Ok(d) } else { Err("this phone's video decoder could not start".into()) }
             }
         }
-        pub fn decode(&mut self, data: &[u8], time: u64, wanted: bool) -> Result<Option<Vec<u8>>, String> {
+        pub fn decode(&mut self, data: &[u8], time: u64, want: Want) -> Result<Option<View>, String> {
             unsafe {
                 let i = AMediaCodec_dequeueInputBuffer(self.codec, 200_000);
                 if i >= 0 {
@@ -157,7 +167,7 @@ mod system {
                     if n > 0 { std::ptr::copy_nonoverlapping(data.as_ptr(), at, n) }
                     AMediaCodec_queueInputBuffer(self.codec, i as usize, 0, n, time * 100 / 9, 0);
                 }
-                let mut view = None;
+                let mut seen = None;
                 loop {
                     let mut info = Info::default();
                     match AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, 0) {
@@ -165,21 +175,24 @@ mod system {
                             let f = AMediaCodec_getOutputFormat(self.codec);
                             let get = |k: &std::ffi::CStr| { let mut v = 0; AMediaFormat_getInt32(f, k.as_ptr(), &mut v).then_some(v as usize) };
                             if let Some(w) = get(c"width") { self.width = w; self.stride = w }
-                            if let Some(h) = get(c"height") { self.height = h }
+                            if let Some(h) = get(c"height") { self.height = h; self.rows = h }
                             if let Some(s) = get(c"stride").filter(|s| *s > 0) { self.stride = s }
+                            if let Some(r) = get(c"slice-height").filter(|r| *r >= self.height) { self.rows = r }
+                            // Phone makers have layouts of their own. Those are looked at without colour.
+                            self.colour = match get(c"color-format") { Some(21) => Colour::Pairs, Some(19) => Colour::Planes, _ => Colour::None };
                             AMediaFormat_delete(f);
                         }
                         -3 => {}
                         i if i >= 0 => {
-                            if wanted {
+                            if want != Want::Nothing {
                                 let mut size = 0;
                                 let at = AMediaCodec_getOutputBuffer(self.codec, i as usize, &mut size);
                                 let from = (info.offset.max(0) as usize).min(size);
-                                if !at.is_null() { view = Some(crate::motion::shrink(std::slice::from_raw_parts(at.add(from), size - from), self.width, self.height, self.stride)) }
+                                if !at.is_null() { seen = Some(view(std::slice::from_raw_parts(at.add(from), size - from), self.width, self.height, self.stride, self.rows, self.colour, want)) }
                             }
                             AMediaCodec_releaseOutputBuffer(self.codec, i as usize, false);
                         }
-                        -1 => return Ok(view),
+                        -1 => return Ok(seen),
                         e => return Err(format!("decoder stopped ({e})")),
                     }
                 }
@@ -197,7 +210,7 @@ mod tests {
         let clip = crate::mp4::tests::h265_clip();
         // Machines without the extension only get the message.
         let mut d = match super::Decoder::new(320, 180, true) { Ok(d) => d, Err(e) => { println!("skipped: {e}"); return assert!(e.contains("HEVC Video Extensions")) } };
-        let views: Vec<_> = clip.iter().enumerate().filter_map(|(i, p)| d.decode(p, i as u64 * 6000, true).unwrap()).collect();
+        let views: Vec<_> = clip.iter().enumerate().filter_map(|(i, p)| d.decode(p, i as u64 * 6000, super::Want::Small).unwrap().map(|v| v.small)).collect();
         println!("{} pictures of {} blocks", views.len(), views[0].len());
         assert!(views.len() > 5 && views.iter().all(|v| v.len() % 40 == 0 && (22..=24).contains(&(v.len() / 40)) && v.iter().max() > v.iter().min()));
     }

@@ -326,6 +326,24 @@ impl Sink for Feed<'_> {
     }
 }
 
+/// Play a film (see examples/people.rs) at 15 pictures a second, as a camera would send it.
+#[cfg(test)]
+pub fn play_film(live: &Live, film: &[u8]) {
+    let mut feed = Feed { live, stop: Default::default(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
+    let (mut rest, mut sorter, start) = (film, mp4::Sorter::default(), Instant::now());
+    for n in 0u32.. {
+        let Some((size, r)) = rest.split_first_chunk::<4>() else { return };
+        let end = 1 + u32::from_le_bytes(*size) as usize;
+        let parts = r[1..end].windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 0, 1]).map(|(i, _)| i).collect::<Vec<_>>();
+        let nals: Vec<&[u8]> = parts.iter().enumerate().map(|(i, at)| &r[1..end][at + 4..parts.get(i + 1).copied().unwrap_or(end - 1)]).collect();
+        let sorted = sorter.sort(&nals);
+        if let Some(p) = sorted.params { feed.params(p) }
+        feed.picture(&sorted.picture, n * 6000, sorted.key);
+        rest = &r[end..];
+        std::thread::sleep((Duration::from_micros(66_667) * n).saturating_sub(start.elapsed()));
+    }
+}
+
 /// Connect, keep the first full picture as a one-picture video, and leave.
 pub fn still(address: Url, folder: &Path, limit: Duration) -> Res<PathBuf> {
     struct One { params: Option<Params>, found: SyncSender<(Params, Vec<u8>)>, stop: Arc<AtomicBool> }

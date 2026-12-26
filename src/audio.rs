@@ -2,6 +2,7 @@
 use crate::rtsp::{g711, Audio, Code};
 use crate::util::*;
 use crate::v380::{Mode, Talk};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use symphonia_core::audio::SampleBuffer;
@@ -61,7 +62,9 @@ impl Decoder {
 
 /// One talker at a time. Stalled sessions end even if the page disappears.
 #[derive(Default)]
-pub struct Speaker { state: Mutex<(Option<String>, Vec<i16>)> }
+pub struct Speaker { state: Mutex<(Option<String>, Vec<i16>)>,
+    /// The siren that sounds by itself while a person is in view.
+    pub guarding: AtomicBool }
 
 impl Speaker {
     pub fn start(self: &Arc<Self>, host: &str, password: &str, mode: Mode) -> Res<(String, &'static str)> {
@@ -96,6 +99,27 @@ impl Speaker {
             std::thread::sleep(tick.saturating_duration_since(Instant::now()));
         }
         self.stop(&token);
+    }
+    pub fn busy(&self) -> bool { self.state.lock().unwrap().0.is_some() }
+    /// Sound the siren for as long as `keep` says. Returns once the camera was told to stop.
+    pub fn guard(&self, open: impl FnOnce() -> Res<Talk>, keep: impl Fn() -> bool) -> Res<()> {
+        let token = hex(&random::<16>());
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.0.is_some() { return Ok(()) }
+            *s = (Some(token.clone()), vec![]);
+        }
+        self.guarding.store(true, Ordering::Relaxed);
+        let result = open().and_then(|mut talk| {
+            while keep() && self.state.lock().unwrap().0.as_ref() == Some(&token) {
+                talk.transmit(&[])?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())             // leaving turns the siren off
+        });
+        self.stop(&token);
+        self.guarding.store(false, Ordering::Relaxed);
+        result
     }
     pub fn push(&self, token: &str, data: &[u8]) -> Res<()> {
         let mut s = self.state.lock().unwrap();

@@ -185,6 +185,7 @@ public class MainActivity extends Activity {
         Phone phone = new Phone();
         if (phone.canPip() && phone.autoPip()) {
             leaveFull();
+            showPip(true);
             phone.pip();
         }
     }

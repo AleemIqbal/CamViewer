@@ -183,6 +183,7 @@ function render() {
   $("#zoomLevel").textContent = zoom.toFixed(1)+"×";
   img.style.filter = filter;
   img.style.transform = 'translate('+left+'px,'+top+'px) scale('+x*scale+','+y*scale+')';
+  $("#people").style.transform = img.style.transform;
   if ($("#preview")) {
     $("#preview").style.filter = filter;
     $("#preview").style.transform = 'scale('+x+','+y+')';
@@ -235,6 +236,46 @@ function adjust() {
   options.querySelector("button").onclick = () => { settings = {...defaults}; saveImage(); adjust(); };
 }
 $("#adjust").onclick = adjust;
+
+// Boxes around people, and the siren that sounds for them. The app looks, this page only draws.
+const people = $("#people"), sirenAuto = $("#sirenAuto");
+let sirenError = "";
+function drawPeople(list) {
+  const w = img.videoWidth, h = img.videoHeight;
+  const none = !list.length || !w;
+  people.toggleAttribute("hidden",none);        // drawings have no "hidden" of their own
+  if (none) return people.replaceChildren();
+  people.setAttribute("viewBox","0 0 "+w+" "+h);
+  const kept = new Map([...people.children].map(r => [r.dataset.number,r]));
+  for (const [number,[l,t,r,b]] of list) {
+    const box = kept.get(""+number) || people.appendChild(document.createElementNS("http://www.w3.org/2000/svg","rect"));
+    kept.delete(""+number);
+    box.dataset.number = number;
+    Object.assign(box.style,{x:l*w+"px",y:t*h+"px",width:(r-l)*w+"px",height:(b-t)*h+"px"});
+  }
+  for (const gone of kept.values()) gone.remove();
+}
+async function lookForPeople() {
+  let pause = 1000;
+  if (document.body.dataset.page==="live" && !document.hidden && (motion.highlight || motion.siren)) {
+    try {
+      const s = await api("/api/people");
+      drawPeople(motion.highlight && live && hasFrame ? s.people : []);
+      sirenAuto.hidden = !s.siren;
+      if (s.error && s.error!==sirenError) toast("Siren: "+s.error);
+      sirenError = s.error;
+      pause = 250;
+    } catch { drawPeople([]); }
+  } else { drawPeople([]); sirenAuto.hidden = true; }
+  setTimeout(lookForPeople,pause);
+}
+lookForPeople();
+sirenAuto.onclick = async e => {
+  e.stopPropagation();
+  sirenAuto.disabled = true;
+  try { await api("/api/siren",{}); toast("Siren stopped until this person has gone"); } catch (x) { toast(x.message); }
+  sirenAuto.disabled = false;
+};
 
 const history = window.motionHistory = [], sample = document.createElement("canvas");
 sample.width = 160; sample.height = 90;

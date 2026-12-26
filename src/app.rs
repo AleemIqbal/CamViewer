@@ -121,9 +121,9 @@ pub fn clip_name(name: &str) -> bool { parse_clip(name).is_some() }
 struct Controls { generation: u64, camera: Option<Camera>, error: Option<Fail>, failed: Option<Instant>, busy: bool }
 
 pub struct App {
-    dir: PathBuf, config: Mutex<Config>, live: Arc<Live>, motion: Arc<Motion>, speaker: Arc<Speaker>,
+    dir: PathBuf, config: Mutex<Config>, live: Arc<Live>, motion: Arc<Motion>, speaker: Arc<Speaker>, hushed: AtomicBool, siren_error: Mutex<String>,
     controls: Mutex<Controls>, connecting: Mutex<()>, settings: Mutex<()>, snapshot: Mutex<Vec<u8>>,
-    key: String, port: u16, active: AtomicBool, link: Arc<Link>, cloud: Arc<Cloud>,
+    key: String, port: u16, active: AtomicBool, link: Arc<Link>, cloud: Arc<Cloud>, card: crate::card::Card,
     /// Extra cameras the grid shows, each with the number of grids that show it.
     extras: Mutex<HashMap<String, (Arc<Live>, usize)>>,
     /// Makes CamViewer start with Windows, or stops it. Only the Windows window sets this.
@@ -162,7 +162,7 @@ impl App {
     pub fn start(dir: &Path) -> std::io::Result<(Arc<App>, String)> {
         let _ = fs::create_dir_all(dir);
         let mut config = defaults();
-        config.extend(json!({"id": "main", "others": [], "motion_clips": false}).as_object().unwrap().clone());
+        config.extend(json!({"id": "main", "others": [], "motion_clips": false, "motion_people": false, "person_siren": false, "person_highlight": false}).as_object().unwrap().clone());
         let path = dir.join("config.json");
         match fs::read(&path).map(|d| serde_json::from_slice::<Config>(&d)) {
             Ok(Ok(saved)) => config.extend(saved),
@@ -177,13 +177,15 @@ impl App {
         let link = link::open(dir);
         let app = Arc::new(App {
             dir: dir.into(), config: Mutex::new(config), motion: Motion::new(dir.join("recordings"), live.clone()), live,
-            speaker: Default::default(), controls: Default::default(), connecting: Mutex::new(()), settings: Mutex::new(()),
+            speaker: Default::default(), hushed: AtomicBool::new(false), siren_error: Default::default(), controls: Default::default(), connecting: Mutex::new(()), settings: Mutex::new(()),
             snapshot: Default::default(), key: hex(&random::<16>()), port, active: AtomicBool::new(true), link, cloud: cloud::open(dir),
-            extras: Default::default(), startup: OnceLock::new() });
+            extras: Default::default(), startup: OnceLock::new(), card: crate::card::Card::new(dir) });
         if cfg!(windows) { app.link.host(app.clone()) }
         app.apply(&app.config());
         let me = app.clone();
         std::thread::spawn(move || me.match_v380());
+        let me = app.clone();
+        std::thread::spawn(move || me.guard());
         let me = app.clone();
         std::thread::spawn(move || crate::http::serve(listener, move |q, r| me.handle(q, r)));
         let address = format!("http://127.0.0.1:{port}/?key={}", app.key);
@@ -192,11 +194,44 @@ impl App {
     /// Finish recordings and let go of the camera, or pick it up again.
     pub fn set_active(&self, on: bool) {
         if self.active.swap(on, Ordering::Relaxed) == on { return }
-        self.motion.status.lock().unwrap().on = on && self.config()["motion_clips"] == true;
+        self.watch_for(&self.config());
         if !on { self.speaker.stop_any() }
         self.live.pause(!on);
         // A phone in the background keeps no connections open. The home PC goes on serving its phones until it closes.
         if !on && !cfg!(windows) { self.link.rest() }
+    }
+    fn watch_for(&self, c: &Config) {
+        let mut m = self.motion.status.lock().unwrap();
+        let on = |key: &str| self.is_active() && c[key] == true;
+        (m.on, m.people, m.siren, m.highlight) = (on("motion_clips"), c["motion_people"] == true, on("person_siren"), on("person_highlight"));
+    }
+    /// Keep the camera's siren on while a person is in view.
+    fn guard(&self) {
+        const LEFT: Duration = Duration::from_secs(3);          // out of view this long
+        let mut wait = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            // Stopped by hand: quiet until that person has gone.
+            if self.hushed.load(Ordering::Relaxed) {
+                if self.motion.someone(Duration::from_secs(10)) { continue }
+                self.hushed.store(false, Ordering::Relaxed);
+            }
+            let wanted = || self.motion.status.lock().unwrap().siren && !self.hushed.load(Ordering::Relaxed) && self.motion.someone(LEFT);
+            if !wanted() || Instant::now() < wait || self.speaker.busy() { continue }
+            let result = self.place().and_then(|(h, p)| self.speaker.guard(|| crate::v380::Talk::new(&h, &p, Mode::Alarm), wanted));
+            if result.is_err() { wait = Instant::now() + Duration::from_secs(20) }
+            *self.siren_error.lock().unwrap() = result.err().map(|e| e.text).unwrap_or_default();
+        }
+    }
+    /// The user wants quiet, or the speaker for something else.
+    fn hush(&self) {
+        if !self.speaker.guarding.load(Ordering::Relaxed) { return }
+        self.hushed.store(true, Ordering::Relaxed);
+        self.speaker.stop_any();
+        for _ in 0..30 {
+            if !self.speaker.guarding.load(Ordering::Relaxed) { break }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     /// The Windows window is there: it can stay in the background and start with Windows.
     pub fn desktop(&self, startup: fn(bool) -> Res<()>) {
@@ -330,7 +365,7 @@ impl App {
     pub fn close(&self) {
         self.set_active(false);
         for _ in 0..30 {                     // let a motion clip and the siren finish
-            if !self.motion.status.lock().unwrap().saving { break }
+            if !self.motion.status.lock().unwrap().saving && !self.speaker.guarding.load(Ordering::Relaxed) { break }
             std::thread::sleep(Duration::from_millis(100));
         }
         self.link.rest();
@@ -370,9 +405,10 @@ impl App {
         {
             let mut m = self.motion.status.lock().unwrap();
             let id = self.view(c).0;
-            m.on = c["motion_clips"] == true;
             m.suffix = if id == "main" { String::new() } else { format!("_{id}") };
         }
+        self.watch_for(c);
+        self.motion.forget();
         self.cloud.use_camera(&text(c, "id"));
         for one in std::iter::once(c).chain(c["others"].as_array().into_iter().flatten().filter_map(Value::as_object)) {
             let lan = text(one, "lan_password");
@@ -471,10 +507,12 @@ impl App {
                 let s = self.live.state();
                 let out = json!({"video": s.status, "fps": (s.fps * 10.).round() / 10., "recording": s.recording.is_some(),
                     "record_error": s.record_error, "configured": configured, "server": server, "route": if self.cloud.active() { "v380" } else { self.link.route() }, "controls": controls, "camera": camera,
-                    "motion": {"on": m.on, "saving": m.saving, "saved": m.saved, "error": m.error}});
+                    "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved, "error": m.error}});
                 drop(s);
                 r.json(200, &out)
             }
+            "/api/people" => r.json(200, &json!({"people": self.motion.people(), "siren": self.speaker.guarding.load(Ordering::Relaxed),
+                "error": *self.siren_error.lock().unwrap()})),
             "/api/config" => {
                 let Value::Object(mut c) = profile(&self.config()) else { unreachable!() };
                 c.remove("id");
@@ -514,6 +552,8 @@ impl App {
                 Ok(data) => r.send(200, "image/jpeg", &[("Cache-Control", "private, max-age=86400")], &data),
                 Err(e) => r.json(404, &json!({"error": e.text})),
             },
+            "/api/card/clips" => self.answer(r, self.card_clips(q.get("day"))),
+            "/api/card/progress" => r.json(200, &json!({"percent": self.card.progress(q.get("name"))})),
             "/api/thumb" => self.picture(r, &self.dir.join("recordings/thumbs").join(format!("{}.jpg", if clip_name(q.get("name")) { q.get("name") } else { "-" }))),
             "/api/position-picture" => match q.get("id").parse::<u32>() {
                 Ok(n) if n < 32 => {
@@ -591,10 +631,40 @@ impl App {
         json!({"clips": found.iter().map(|(n, size)| json!({"name": n, "size": size, "motion": n.starts_with("motion_"),
             "camera": owner(parse_clip(n).unwrap_or("main"))})).collect::<Vec<_>>()})
     }
+    /// Recordings on the memory card of the camera in view.
+    fn card_clips(&self, day: &str) -> Res<Value> {
+        let (host, password) = self.place()?;
+        let (id, name) = self.view(&self.config());
+        let session = Session::new(&host, &password, crate::card::SEARCH).map_err(|e| if e.kind == Kind::Unavailable && !self.cloud.active() {
+            Fail::new(e.kind, format!("{} Recordings on the memory card need it.", e.text)) } else { e })?;
+        Ok(json!({"camera": name, "clips": crate::card::clips(&session, &id, day)?}))
+    }
+    fn card_video(&self, name: &str) -> Res<PathBuf> {
+        if let Some(path) = self.card.have(name) { return Ok(path) }
+        let owner = crate::card::Clip::parse(name).ok_or_else(|| bad("Recording unavailable."))?.camera;
+        self.card.video(name, || {
+            if self.view(&self.config()).0 != owner { return Err(bad("This recording is on another camera. Choose that camera first.")) }
+            let (host, password) = self.place()?;
+            crate::v380::Line::open(&host, &password, crate::card::REPLAY)
+        })
+    }
+    /// A copy among this device's recordings.
+    fn keep(&self, path: &Path, name: &str) -> Res<Value> {
+        let folder = self.dir.join("recordings");
+        let failed = |_| other("The video could not be saved. Check the free space on this device.");
+        fs::create_dir_all(&folder).map_err(failed)?;
+        if !folder.join(name).exists() {
+            let part = folder.join(format!("{name}.part"));
+            fs::copy(path, &part).and_then(|_| fs::rename(&part, folder.join(name))).map_err(failed)?;
+        }
+        Ok(json!({"name": name}))
+    }
     fn clip(&self, q: &Request, r: &mut Reply) -> Io {
         let name = q.get("name");
         let path = if crate::replay::Clip::parse(name).is_some() {
             match self.cloud.video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
+        } else if crate::card::Clip::parse(name).is_some() {
+            match self.card_video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
         } else if self.found().iter().any(|f| f.0 == name) { self.dir.join("recordings").join(name) }
         else { return r.json(404, &json!({"error": "Recording unavailable."})) };
         let mut file = fs::File::open(path)?;
@@ -729,14 +799,13 @@ impl App {
                 let path = self.cloud.video(name)?;
                 let clip = crate::replay::Clip::parse(name).ok_or_else(|| bad("Recording unavailable."))?;
                 let own = self.cloud.own(clip.camera).unwrap_or_else(|| format!("{:08x}", clip.camera));
-                let (folder, name) = (self.dir.join("recordings"), clip.saved_as(&own));
-                let failed = |_| other("The video could not be saved. Check the free space on this device.");
-                fs::create_dir_all(&folder).map_err(failed)?;
-                if !folder.join(&name).exists() {
-                    let part = folder.join(format!("{name}.part"));
-                    fs::copy(path, &part).and_then(|_| fs::rename(&part, folder.join(&name))).map_err(failed)?;
-                }
-                Ok(json!({"name": name}))
+                self.keep(&path, &clip.saved_as(&own))
+            }
+            "/api/card/fetch" => { let path = self.card_video(b["name"].as_str().unwrap_or(""))?; Ok(json!({"size": fs::metadata(path)?.len()})) }
+            "/api/card/save" => {
+                let name = b["name"].as_str().unwrap_or("");
+                let clip = crate::card::Clip::parse(name).ok_or_else(|| bad("Recording unavailable."))?;
+                self.keep(&self.card_video(name)?, &clip.saved_as())
             }
             "/api/v380/sign-out" => { self.cloud.sign_out()?; self.v380_changed() }
             "/api/v380/on" => { self.cloud.set_on(b["on"] == true)?; self.v380_changed() }
@@ -823,13 +892,25 @@ impl App {
             "/api/motion" => {
                 let mut c = self.config();
                 let mut new = c.clone();
-                new["motion_clips"] = json!(b["on"] == true);
+                if let Some(on) = b["on"].as_bool() { new["motion_clips"] = json!(on) }
+                if let Some(people) = b["people"].as_bool() {
+                    new["motion_people"] = json!(people);
+                    if people { new["motion_clips"] = json!(true) }          // nothing would be saved otherwise
+                }
+                for (name, key) in [("siren", "person_siren"), ("highlight", "person_highlight")] {
+                    if let Some(on) = b[name].as_bool() { new[key] = json!(on) }
+                }
                 self.save(&new)?;
                 *c = new;
+                self.watch_for(&c);
+                self.siren_error.lock().unwrap().clear();
                 let mut m = self.motion.status.lock().unwrap();
-                m.on = b["on"] == true;
                 m.error.clear();
-                Ok(json!({"on": m.on}))
+                Ok(json!({"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight}))
+            }
+            "/api/siren" => {
+                self.hush();
+                Ok(done)
             }
             "/api/autodetect" => {
                 let uri = self.camera()?.stream_uri()?;
@@ -947,6 +1028,7 @@ impl App {
         let result = match action {
             "check" => self.place().and_then(|(h, p)| crate::v380::Talk::new(&h, &p, Mode::Check)).map(|t| json!({"codec": t.codec, "v380": true})),
             "start" => {
+                self.hush();
                 let mode = if q.header("x-camviewer-mode") == "alarm" { Mode::Alarm } else { Mode::Speak };
                 self.place().and_then(|(h, p)| self.speaker.start(&h, &p, mode)).map(|(token, codec)| json!({"token": token, "codec": codec}))
             }
@@ -1008,6 +1090,23 @@ mod tests {
         assert_eq!(ask(port, &format!("GET / HTTP/1.1\r\n{cookie}\r\n")).0, 200);
         let post = |path: &str, extra: &str, body: &str| ask(port, &format!("POST {path} HTTP/1.1\r\n{cookie}{extra}Content-Length: {}\r\n\r\n{body}", body.len()));
         assert_eq!(post("/api/motion", "Origin: http://127.0.0.1:1\r\n", "{}").0, 403);
+        // People only brings motion clips with it, and stays remembered when those are turned off.
+        for (ask, on, people) in [("{}", false, false), (r#"{"people":true}"#, true, true), (r#"{"on":false}"#, false, true), (r#"{"on":true}"#, true, true), (r#"{"people":false}"#, true, false), (r#"{"on":false}"#, false, false)] {
+            assert_eq!(post("/api/motion", "", ask).0, 200);
+            let c = app.config();
+            assert_eq!((&c["motion_clips"], &c["motion_people"]), (&json!(on), &json!(people)), "{ask}");
+            let m = app.motion.status.lock().unwrap();
+            assert_eq!((m.on, m.people), (on, people), "{ask}");
+        }
+        assert_eq!(post("/api/motion", "", r#"{"siren":true,"highlight":true}"#).0, 200);
+        let flags = || { let m = app.motion.status.lock().unwrap(); (m.on, m.siren, m.highlight) };
+        assert_eq!(flags(), (false, true, true));
+        app.set_active(false);
+        assert_eq!(flags(), (false, false, false), "nothing sounds or looks while the app rests");
+        app.set_active(true);
+        assert_eq!(flags(), (false, true, true));
+        assert!(ask(port, &format!("GET /api/people HTTP/1.1\r\n{cookie}\r\n")).1.contains(r#""people":[]"#));
+        assert_eq!((post("/api/siren", "", "{}").0, post("/api/motion", "", r#"{"siren":false,"highlight":false}"#).0), (200, 200));
         assert_eq!(post("/api/config", "", r#"{"name":" Door ","user":"admin","password":"secret-x","onvif_port":8899}"#).0, 200);
         let (_, shown) = ask(port, &format!("GET /api/config HTTP/1.1\r\n{cookie}\r\n"));
         assert!(shown.contains("\"Door\"") && shown.contains(HIDDEN) && !shown.contains("secret-x"));

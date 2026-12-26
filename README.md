@@ -6,7 +6,7 @@
 
 ## Features
 
-Local viewing · PC pairing · V380 cloud playback · Camera grid
+Local viewing · People detection · PC pairing · SD card and V380 cloud playback · Camera grid
 
 ## Screenshots
 
@@ -33,6 +33,8 @@ The V380 route (`src/cloud.rs`) is off until you sign in to V380 in the app. Wit
 
 Cloud videos (`src/replay.rs`, Playback, V380 cloud) lists and plays what the cameras saved on V380's cloud. V380 serves these over plain HTTP, so the access token and the videos can be read on the way. The last 40 watched are kept in `cloud-videos/`; Save to this device copies one into `recordings/`.
 
+Memory card (`src/card.rs`, Playback, SD card) lists and plays what the camera in view recorded on its own card, at home or through V380. It only reads. Long recordings are shown in parts of five minutes; the last 10 watched are kept in `card-videos/`. It needs V380's current service on the camera (port 8089), so the first V380 cameras are left out.
+
 Finding cameras (`src/scan.rs`) asks over ONVIF and V380's own search call, and looks at ports 8089, 554, 8899 and 8800 on each private /24 network this device is on. When a camera's RTSP service is off, the picture and sound come over V380's local service on port 8089 (`v380::beside`), with the LAN password. Cameras that only offer port 8800 (V380's first protocol) are listed as older cameras and need their V380 number, username and password in Connection.
 
 V380's servers reach every camera of platform type 2 and up. Its own app does the same for `pver` below 5, and uses it as the second choice from 5 on, where a message service comes first. A key missing from the camera list is asked for with `renew-public-key`.
@@ -42,6 +44,10 @@ Older cameras (`src/old.rs`, platform type 0 and 1) speak V380's earlier protoco
 V380's own routes play H.264 and H.265 (`src/mp4.rs`) without re-encoding; over RTSP only H.264 works. H.265 needs a device that can decode it: on Windows that takes "HEVC Video Extensions" from the Microsoft Store, on Android a phone whose WebView supports it.
 
 Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Only the camera in view records motion clips.
+
+People only (`src/person.rs`, Settings, App) saves a motion clip only when a person moves in the picture. A small model built into the app looks at the part of the picture that changed, on this device; no picture is sent anywhere. It is off by default and kept as `motion_people` in `config.json`.
+
+The same check has two more uses in Settings, App, both off by default. Highlight people (`person_highlight`) draws a box around each person in the live picture; recordings keep the plain picture. Siren while a person is in view (`person_siren`) sounds the camera's own siren over V380's local service or V380 route, and switches it off about three seconds after the person has gone, when it is stopped by hand, or when CamViewer closes. A person has to move to be noticed, and is let go after a minute without any movement. Stopped by hand, the siren stays quiet until nobody has been in view for ten seconds.
 
 The Windows app stays next to the clock after its window closes, and starts with Windows (`--background`, `src/startup.rs`). Both can be turned off in Settings, App, and are kept as `keep_running` and `start_with_windows` in `config.json`. The Android app lock (`MainActivity.java`) lets the phone check the fingerprint, face or screen lock; CamViewer stores no PIN.
 
@@ -82,4 +88,4 @@ Confirm the displayed publisher matches the one you expect before running the ap
 
 ## License
 
-CamViewer is licensed under the MIT License; see LICENSE. Third-party dependencies and the bundled Microsoft WebView2Loader.dll are subject to their own licenses.
+CamViewer is licensed under the MIT License; see LICENSE. Third-party dependencies and the bundled Microsoft WebView2Loader.dll are subject to their own licenses, and so is the YOLOX model in `assets/people.onnx` (Apache License 2.0, see `assets/people.txt`).

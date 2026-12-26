@@ -5,8 +5,12 @@ const make = (tag, props={}, ...children) => {
   node.append(...children);
   return node;
 };
-const isCloud = name => /^cloud_/.test(name);
+const isCloud = name => /^cloud_/.test(name), isCard = name => /^card_/.test(name);
 const parts = name => {
+  if (isCard(name)) {
+    const [,,start,from] = name.split("_"), at = new Date(+start+from*1000);
+    return {day:iso(at),clock:[at.getHours(),at.getMinutes(),at.getSeconds()].map(n => String(n).padStart(2,"0")).join(":")};
+  }
   if (isCloud(name)) {
     const [,,,d,t] = name.split("_");
     return {day:[d.slice(0,4),d.slice(4,6),d.slice(6)].join("-"),clock:t.match(/../g).join(":")};
@@ -49,6 +53,7 @@ function route() {
     const wanted = clip ? decodeURIComponent(clip) : null;
     if (wanted!==chosen) { chosen = wanted; wanted ? play(wanted) : idle(); }
     if (wanted && isCloud(wanted)) source = "cloud";
+    if (wanted && isCard(wanted)) source = "card";
   } else { chosen = null; idle(); }
   if (page==="playback" || page==="events") load(); else drawRecents();
 }
@@ -132,7 +137,7 @@ function drawRecents() {
   if (failure) return box.replaceChildren(...message(failure,"Try again",load));
   if (motion.error) return box.replaceChildren(...message(motion.error));
   if (!motion.on && !clips.some(c => c.motion)) return box.replaceChildren(...message("Save a clip on this device whenever something moves.","Turn on",
-    () => saveMotion(true).then(() => toast("Motion clips on"),e => toast(e.message))),...cards);
+    () => saveMotion({on:true}).then(() => toast("Motion clips on"),e => toast(e.message))),...cards);
   box.replaceChildren(...(cards.length ? cards : message("No clips yet. The next movement will appear here.")));
 }
 let shown = "";
@@ -149,6 +154,64 @@ document.addEventListener("motion",() => {
 let filter = "all", source = "device";
 for (const b of document.querySelectorAll("#clipSource button")) b.onclick = () => { source = b.value; drawPlayback(); };
 window.showCloud = () => { source = "cloud"; location.hash==="#playback" ? drawPlayback() : location.hash = "#playback"; };
+
+// Recordings on the memory card in the camera.
+const sd = {asked:0,camera:null,busy:false,error:"",day:"",clips:[]};
+async function openCard(day=sd.day || (chosen && isCard(chosen) ? parts(chosen).day : iso(new Date()))) {
+  const mine = ++sd.asked;
+  Object.assign(sd,{camera:current?.id ?? "",busy:true,error:"",day,clips:[]});
+  drawCard();
+  try {
+    const {clips} = await api("/api/card/clips?day="+day);
+    if (mine!==sd.asked) return;
+    sd.clips = clips;
+  } catch(e) {
+    if (mine!==sd.asked) return;
+    sd.error = e.message;
+  }
+  sd.busy = false;
+  const pick = $("#cardHour"), before = pick.value, hours = [...new Set(sd.clips.map(c => parts(c.name).clock.slice(0,2)))];
+  pick.replaceChildren(make("option",{value:"",textContent:"Any time"}),...hours.map(h => make("option",{value:h,textContent:h+":00 – "+h+":59"})));
+  if (hours.includes(before)) pick.value = before;
+  drawCard();
+}
+let drawnCard = null;
+function drawCard() {
+  if (page!=="playback" || source!=="card") return;
+  drawnCard = sd.clips;
+  const box = $("#clipList"), today = iso(new Date());
+  $("#cardDay").value = sd.day;
+  $("#cardDay").max = today;
+  $("#cardAfter").disabled = sd.day>=today;
+  $("#cardHour").hidden = !sd.clips.length;
+  if (sd.busy) return box.replaceChildren(make("p",{className:"note",textContent:"Asking the camera for its recordings…"}));
+  if (sd.error) return box.replaceChildren(make("p",{className:"note",textContent:sd.error}),make("button",{textContent:"Try again",onclick:() => openCard()}));
+  if (!sd.clips.length) return box.replaceChildren(make("p",{className:"note",textContent:"The memory card has no recordings from this day."}));
+  const hour = $("#cardHour").value, groups = new Map();
+  for (const c of sd.clips) { const h = parts(c.name).clock.slice(0,2); if (!hour || h===hour) groups.set(h,[...(groups.get(h) || []),c]); }
+  const row = clip => {
+    const b = make("button",{className:"clipRow"},make("span",{},make("b",{textContent:parts(clip.name).clock}),
+      make("small",{textContent:clock(clip.seconds)+" · "+clip.kind})));
+    b.dataset.name = clip.name;
+    if (clip.name===chosen) b.setAttribute("aria-current","true");
+    b.onclick = () => open(clip);
+    return b;
+  };
+  box.replaceChildren(...[...groups].map(([h,some]) => make("section",{className:"day"},
+    make("h3",{textContent:h+":00 · "+some.length+(some.length===1 ? " video" : " videos")}),make("div",{className:"clipRows plain"},...some.map(row)))));
+  box.querySelector("[aria-current]")?.scrollIntoView({block:"nearest"});
+}
+const cardMove = by => { const d = new Date(sd.day+"T12:00"); d.setDate(d.getDate()+by); openCard(iso(d)); };
+$("#cardBefore").onclick = () => cardMove(-1);
+$("#cardAfter").onclick = () => cardMove(1);
+$("#cardDay").onchange = () => { if ($("#cardDay").value) openCard($("#cardDay").value); else $("#cardDay").value = sd.day; };
+$("#cardHour").onchange = () => { drawCard(); $("#clipList").scrollTop = 0; };
+$("#cardAgain").onclick = () => openCard();
+/** The recording that follows this one, so a long stretch plays on. */
+function cardNext(name) {
+  const [,camera,start,from,seconds] = name.split("_"), end = +start+(+from + +seconds)*1000;
+  return sd.clips.filter(c => { const [,own,s,f] = c.name.split("_"), at = +s+f*1000; return own===camera && at>=end-2000 && at<=end+5000; }).pop();
+}
 
 // Videos the camera saved on V380's cloud.
 const cloud = {asked:0,ready:false,busy:false,error:"",sign:false,day:"",clips:[]};
@@ -226,8 +289,11 @@ $("#clearDay").onclick = () => { $("#clipDay").value = ""; drawPlayback(); };
 function drawPlayback() {
   if (page!=="playback") return;
   for (const b of document.querySelectorAll("#clipSource button")) b.setAttribute("aria-pressed",b.value===source);
-  $("#clipFilter").hidden = $("#deviceDays").hidden = source==="cloud";
+  $("#clipFilter").hidden = $("#deviceDays").hidden = source!=="device";
+  $("#cardPick").hidden = source!=="card";
   $("#cloudPick").hidden = source!=="cloud";
+  if (source!=="card") drawnCard = null;
+  else return sd.camera!==(current?.id ?? "") ? openCard() : (drawnCard!==sd.clips || !$("#clipList").firstChild) && drawCard();
   if (source==="cloud") return cloud.ready ? drawCloudOnce() : openCloud();
   drawnCloud = null;
   const day = $("#clipDay").value, box = $("#clipList"), stop = blocked();
@@ -255,25 +321,47 @@ function drawCloudOnce() { if (drawnCloud!==cloud.clips || !$("#clipList").first
 
 // ---------- events page ----------
 $("#eventsSwitch").append(motionSwitch());
-document.addEventListener("motion",() => { $("#eventsSwitch input").checked = motion.on; });
+// Every copy of the two switches follows the saved setting.
+document.addEventListener("motion",() => {
+  for (const i of document.querySelectorAll("input[data-motion]")) if (!i.disabled) i.checked = motionState(i.dataset.motion);
+});
 function drawEvents() {
   if (page!=="events") return;
   const list = clips.filter(c => c.motion), stop = blocked();
   $("#eventList").replaceChildren(...(stop || (list.length ? byDay(list,card,"clipGrid") : [make("p",{className:"note",
-    textContent:motion.on ? "No clips yet. Movement in the picture will appear here." : "Turn on motion clips to record movement automatically."})])));
+    textContent:motion.on ? motion.people ? "No clips yet. People in the picture will appear here." : "No clips yet. Movement in the picture will appear here." : "Turn on motion clips to record movement automatically."})])));
   const alerts = window.motionHistory;
   $("#tabAlerts").hidden = !alerts.length;
   $("#alertList").replaceChildren(...alerts.map(a => make("figure",{},make("img",{src:a.image,alt:"Motion preview"}),
     make("figcaption",{textContent:a.time+" · "+a.area+"% changed"}))));
 }
-function motionSwitch() {
-  const row = make("div",{className:"setRow"});
-  row.innerHTML = '<span class="rowText"><b>Save motion clips</b><small>Saved on this device only. The oldest are deleted after 5 GB.</small></span><input type="checkbox" class="switch" role="switch" aria-label="Save motion clips">';
-  const input = row.lastChild;
-  input.checked = motion.on;
-  input.onchange = () => saveMotion(input.checked).catch(e => { input.checked = !input.checked; toast(e.message); });
-  return row;
+function motionState(key) { return !!motion[key] && (key!=="people" || !!motion.on); }
+/** Rows that follow the saved setting wherever they are shown. */
+function motionRows(rows) {
+  const both = make("div",{className:"motionRows"});
+  for (const [key,title,hint,sure] of rows) {
+    const row = make("div",{className:"setRow"}), input = make("input",{type:"checkbox",className:"switch",checked:motionState(key)});
+    input.setAttribute("role","switch"); input.setAttribute("aria-label",title);
+    input.dataset.motion = key;
+    input.onchange = async () => {
+      if (input.checked && sure && !confirm(sure)) { input.checked = false; return; }
+      input.disabled = true;
+      try { await saveMotion({[key]:input.checked}); } catch (e) { toast(e.message); }
+      input.disabled = false;
+      input.checked = motionState(key);
+    };
+    row.append(make("span",{className:"rowText"},make("b",{textContent:title}),make("small",{textContent:hint})),input);
+    both.append(row);
+  }
+  return both;
 }
+function motionSwitch() { return motionRows([
+  ["on","Save motion clips","Saved on this device only. The oldest are deleted after 5 GB."],
+  ["people","People only","Saves a clip only when a person is moving. Pets, cars and shadows are ignored. Checked on this device; needs more battery and processor."]]); }
+window.personSwitch = () => motionRows([
+  ["highlight","Highlight people","Draws a box around each person in the live picture. Recordings and snapshots stay as they are."],
+  ["siren","Siren while a person is in view","Sounds the camera’s siren until the person has gone. You can stop it on the live picture. CamViewer has to be running.",
+    "The camera’s siren will sound by itself whenever anyone is in view, also you and your family. Turn it on?"]]);
 window.motionSwitch = motionSwitch;
 
 // ---------- player ----------
@@ -296,26 +384,33 @@ function progress() {
 function play(name) {
   const query = "?name="+encodeURIComponent(name);
   $("#playerBox").dataset.state = "open";
-  $("#playerTitle").textContent = /^(rec|motion|cloud)_/.test(name) ? clipTitle({name}) : "Recording";
+  $("#playerTitle").textContent = /^(rec|motion|cloud|card)_/.test(name) ? clipTitle({name}) : "Recording";
   $("#downloadClip").href = "/api/download"+query;
   elapsed.textContent = "";
   seek.value = 0;
   seek.disabled = true;
   resume = undefined;
   for (const b of document.querySelectorAll(".clipRow")) b.dataset.name===name ? b.setAttribute("aria-current","true") : b.removeAttribute("aria-current");
-  $("#keepClip").hidden = !isCloud(name);
+  const far = isCloud(name) ? "cloud" : isCard(name) ? "card" : "";
+  $("#keepClip").hidden = !far;
   $("#keepClip").disabled = false;
   $("#keepClip").textContent = "Save to this device";
-  if (!isCloud(name)) {
+  if (!far) {
     player.src = "/api/clip"+query;
     return player.play().catch(() => {});
   }
-  // V380's servers are slow: say so, instead of a player that seems stuck.
+  // V380's servers and memory cards are slow: say so, instead of a player that seems stuck.
   player.pause();
   player.removeAttribute("src");
   player.load();
-  elapsed.textContent = "Getting the video from V380…";
-  api("/api/cloud/fetch",{name}).then(() => {
+  const waiting = far==="card" ? "Getting the video from the camera…" : "Getting the video from V380…";
+  elapsed.textContent = waiting;
+  const ask = far==="card" && setInterval(async () => {
+    if (chosen!==name) return clearInterval(ask);
+    const {percent} = await api("/api/card/progress?name="+encodeURIComponent(name)).catch(() => ({}));
+    if (percent && chosen===name && elapsed.textContent.startsWith(waiting)) elapsed.textContent = waiting+" "+percent+"%";
+  },1000);
+  api("/api/"+far+"/fetch",{name}).finally(() => clearInterval(ask)).then(() => {
     if (chosen!==name) return;
     player.src = "/api/clip"+query;
     player.play().catch(() => {});
@@ -324,13 +419,14 @@ function play(name) {
 $("#keepClip").onclick = async () => {
   const b = $("#keepClip"), name = chosen;
   b.disabled = true;
-  try { await api("/api/cloud/save",{name}); toast("Saved to this device"); if (chosen===name) b.textContent = "Saved"; load(); }
+  try { await api(isCard(name) ? "/api/card/save" : "/api/cloud/save",{name}); toast("Saved to this device"); if (chosen===name) b.textContent = "Saved"; load(); }
   catch(e) { toast(e.message); if (chosen===name) b.disabled = false; }
 };
 player.onloadedmetadata = () => { seek.max = player.duration; seek.step = .01; seek.disabled = false; player.playbackRate = +$("#rate").value; progress(); };
 player.ontimeupdate = progress;
+player.onended = () => { const next = chosen && isCard(chosen) && cardNext(chosen); if (next) open(next); };
 player.onplay = player.onpause = () => { button.textContent = player.paused ? "Play" : "Pause"; };
-player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = isCloud(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
+player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = isCloud(chosen || "") || isCard(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
 button.onclick = () => player.paused ? player.play().catch(() => {}) : player.pause();
 player.onclick = button.onclick;
 $("#rate").onchange = () => { player.playbackRate = +$("#rate").value; };

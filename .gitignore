@@ -25,6 +25,7 @@ v380.json.*
 # Camera media and local diagnostics
 recordings/
 cloud-videos/
+card-videos/
 positions/
 snap_*.jpg
 *.part

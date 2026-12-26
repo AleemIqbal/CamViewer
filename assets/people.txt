@@ -1,0 +1,6 @@
+people.onnx finds people in motion clips (see src/person.rs).
+
+It is yolox_nano.onnx, unchanged, from release 0.1.1rc0 of YOLOX:
+https://github.com/Megvii-BaseDetection/YOLOX
+Copyright (c) 2021-2022 Megvii Inc. All rights reserved.
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0

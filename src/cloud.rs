@@ -68,7 +68,7 @@ impl Way {
     }
 }
 /// What only later cameras can do from away.
-const TOO_OLD: &str = "This is an older V380 camera. CamViewer shows its video and turns it, but its settings, Speak and Alarm are not available here.";
+const TOO_OLD: &str = "This is an older V380 camera. CamViewer shows its video and turns it, but its settings, Speak, Alarm and memory card are not available here.";
 
 struct Agreement { device: u64, key: Key, sid: u8, made: Instant }
 #[derive(Default)]
@@ -765,7 +765,7 @@ mod tests {
     const SPS: [u8; 24] = [0x27,0x4d,0xe0,0x28,0x8d,0x68,0x05,0x00,0x7e,0x9d,0x24,0x7e,0x68,0xc9,0x2c,0x81,0x3d,0xb6,0x93,0x0e,0x68,0xe8,0x4e,0xc8];
 
     #[derive(Default)]
-    struct World { key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, none: bool, shared: bool, unlisted: bool, newer: bool, old: crate::old::tests::Shared, listed: Option<String> }
+    struct World { credit: i64, waited: u32, card: u8, played: Vec<Value>, key: Key, seen: Vec<Value>, offline: bool, calls: u32, exchanges: u32, stale: bool, moved: bool, real: Option<(String, String)>, logins: u32, ended: bool, fetched: u32, none: bool, shared: bool, unlisted: bool, newer: bool, old: crate::old::tests::Shared, listed: Option<String> }
     type Shared = Arc<Mutex<World>>;
 
     fn world() -> (u16, Shared) {
@@ -954,6 +954,60 @@ mod tests {
                         }
                     });
                 }
+                Some(0x30220) => {
+                    let (id, at) = (&m["id"], m["params"]["start"].as_u64().unwrap());
+                    assert_eq!((&m["params"]["filter"], &m["params"]["mode"]), (&json!(15), &json!(2)));
+                    assert_eq!(m["params"]["end"].as_u64().unwrap() - at, 86_399_999);
+                    let part = |slice: u32, flag: u32, list: Value| json!({"id": id, "method_id": 0x30221, "result": {"code": 1000}, "data": {"slice": slice, "flag": flag, "list": list}});
+                    if world.lock().unwrap().card == 0 { let _ = say(&mut c, json!({"id": id, "method_id": 0x30221, "result": {"code": 1111}})); continue }
+                    let _ = say(&mut c, part(0, 1, json!([{"s": -5000, "d": 60000, "t": 1, "r": -1}, {"s": 3_600_000, "d": 640_000, "t": 1, "r": -1}])));
+                    let _ = say(&mut c, part(1, 0, json!([{"s": 36_000_000, "d": 12_000, "t": 2, "r": 36_001_000}])));
+                }
+                Some(0x30222) => {
+                    let p = m["params"].clone();
+                    let mut w = world.lock().unwrap();
+                    if p["mode"].is_null() { if p["pts"].is_null() { w.credit += p["frames"].as_i64().unwrap() } else { w.played.push(json!("stop")) } continue }
+                    w.credit = p["frames"].as_i64().unwrap();
+                    w.played.push(p.clone());
+                    // Card 2 is a camera that takes the start in local time, and finds another recording otherwise.
+                    let wrong = w.card == 2 && p["sts"].as_u64().unwrap() / 1000 == p["pts"].as_u64().unwrap() / 1000;
+                    drop(w);
+                    let (mut out, world) = (c.try_clone().unwrap(), world.clone());
+                    std::thread::spawn(move || {
+                        let info = |n: u32| json!({"method_id": 0x30224, "params": {"time_id": p["time_id"], "info_id": n, "info": {"vattr": {"codec": 4}, "aattr": {"codec": 102, "samplerate": 16000, "bits": 16, "chns": 1}}}});
+                        let _ = say(&mut out, info(1));
+                        let from = p["pts"].as_u64().unwrap() - if wrong { 18_000_000 } else { 0 };
+                        let mut frame = |kind: u8, n: u32, data: &[u8]| {
+                            while { let mut w = world.lock().unwrap(); w.credit -= 1; w.credit < 0 } {
+                                { let mut w = world.lock().unwrap(); w.credit = 0; w.waited += 1; }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            out.write_all(&v380::packet(v380::MEDIA_CMD, &v380::close_media(kind, n, from + n as u64 * 100, data, &key), 7, 0)).is_ok()
+                        };
+                        let film = std::env::var("CAMVIEWER_CARD_FILM").ok().and_then(|f| std::fs::read(f).ok()).unwrap_or_default();
+                        let mut film = &film[..];
+                        for n in 0u32..120 {
+                            let whole = n % 20 == 0;
+                            let mut picture = vec![];
+                            if whole { picture.extend([&[0, 0, 0, 1][..], &SPS, &[0, 0, 0, 1, 0x28, 0xee, 3, 0x12, 0x48]].concat()) }
+                            picture.extend([0, 0, 0, 1, if whole { 0x25 } else { 0x21 }]);
+                            picture.extend((0..500).map(|i| (i % 250) as u8 + 2));
+                            // Real pictures instead, to look at the result: a size, whether it stands alone, and the picture, over and over.
+                            let whole = if let Some((size, rest)) = film.split_first_chunk::<4>() {
+                                let end = 1 + u32::from_le_bytes(*size) as usize;
+                                picture = rest[1..end].to_vec();
+                                let whole = rest[0] == 1;
+                                film = &rest[end..];
+                                whole
+                            } else { whole };
+                            if !frame(if whole { 1 } else { 2 }, n, &picture) || !frame(4, n, &[0xff, 0xf1, 0x60, 0x40, 0, 0, 0, 0, 0xc8, 0, 0x80, 0x23, 0x80]) { return }
+                        }
+                        let _ = say(&mut out, info(3));
+                    });
+                }
+                Some(0x3030A) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"detect": [0, 0, 0, 0, 0, 0, 0, 1]}})); }
+                Some(0x30308) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}})); }
+                Some(0x30300) if m["params"]["dplist"] == json!([0x20100]) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"dplist_result": [{"dpid": 0x20100, "value": 5, "code": 1000}]}})); }
                 Some(0x30300) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"dplist_result": [{"dpid": 0x70101, "value": 45, "code": 1000}]}})); }
                 _ => {}
             }
@@ -1237,6 +1291,76 @@ mod tests {
         let s = crate::settings::read(&Session::over(c.line(SETTINGS).unwrap_or_else(|e| panic!("{}", e.text))).unwrap(), &["volume"]);
         println!("settings over V380: {}", s.map(|v| Value::Object(v).to_string()).unwrap_or_else(|e| e.text));
         assert!(n.pictures > 60 && n.sound > 60);
+    }
+    /// The siren that sounds while a person is in view: on, repeated, and always switched off again.
+    #[test]
+    fn guarding_siren() {
+        let dir = folder();
+        let (port, world) = world();
+        let cloud = Cloud::load(&dir, Servers::pretend(port));
+        cloud.sign_in("me@example.org", "right", false).unwrap();
+        cloud.use_camera("main");
+        cloud.choose(Some(DEVICE)).unwrap();
+        let speaker = crate::audio::Speaker::default();
+        let open = || v380::Talk::over("", "", Session::over(cloud.line(LIVE)?)?, v380::Mode::Alarm);
+        let orders = || { std::thread::sleep(Duration::from_millis(200)); world.lock().unwrap().seen.iter().filter(|m| m["method_id"] == 0x30308).map(|m| m["params"]["in"]["act"].as_i64().unwrap()).collect::<Vec<_>>() };
+        // Someone stays for six seconds.
+        let start = std::time::Instant::now();
+        speaker.guard(open, || { assert!(speaker.guarding.load(Ordering::Relaxed) && speaker.busy()); start.elapsed() < Duration::from_secs(6) }).unwrap_or_else(|e| panic!("{}", e.text));
+        assert_eq!(orders(), [1, 1, 0]);
+        assert!(!speaker.guarding.load(Ordering::Relaxed) && !speaker.busy());
+        // Stopped by hand, with the person still there.
+        std::thread::scope(|s| {
+            s.spawn(|| { std::thread::sleep(Duration::from_millis(600)); speaker.stop_any() });
+            speaker.guard(open, || true).unwrap_or_else(|e| panic!("{}", e.text));
+        });
+        assert_eq!(orders(), [1, 1, 0, 1, 0]);
+        // A camera that cannot be reached leaves the speaker free.
+        assert!(speaker.guard(|| Err(bad("no")), || true).is_err() && !speaker.busy() && !speaker.guarding.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn card_videos() {
+        let dir = folder();
+        let (port, world) = world();
+        let cloud = Cloud::load(&dir, Servers::pretend(port));
+        cloud.sign_in("me@example.org", "right", false).unwrap();
+        cloud.use_camera("main");
+        cloud.choose(Some(DEVICE)).unwrap();
+        let list = |day: &str| crate::card::clips(&Session::over(cloud.line(crate::card::SEARCH)?)?, "main", day);
+        let none = list("2026-12-22").unwrap_err().text;
+        assert!(none.contains("no memory card"), "{none}");
+        world.lock().unwrap().card = 1;
+        let all = list("2026-12-22").unwrap();
+        let kinds: Vec<_> = all.iter().map(|c| (c["seconds"].as_u64().unwrap(), c["kind"].as_str().unwrap())).collect();
+        assert_eq!(kinds, [(12, "Alarm"), (340, "Recorded"), (300, "Recorded")], "newest first, long ones in parts, none from the day before");
+        let name = all[0]["name"].as_str().unwrap();
+        let card = crate::card::Card::new(&dir);
+        let open = || cloud.line(crate::card::REPLAY);
+        // Asked twice at once, fetched once.
+        std::thread::scope(|s| { for _ in 0..2 { s.spawn(|| card.video(name, open).unwrap_or_else(|e| panic!("{}", e.text))); } });
+        let path = card.have(name).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let count = |tag: &[u8]| data.windows(4).filter(|w| *w == tag).count();
+        assert_eq!((&data[4..8], count(b"vide"), count(b"soun"), count(b"mp4a"), count(b"trak")), (&b"ftyp"[..], 1, 1, 1, 2));
+        if let Ok(copy) = std::env::var("CAMVIEWER_KEEP") { std::fs::copy(&path, copy).unwrap(); }
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let w = world.lock().unwrap();
+            assert_eq!(w.played.len(), 2, "played once and stopped: {:?}", w.played);
+            assert_eq!((&w.played[0]["mode"], &w.played[0]["rtype"], &w.played[1]), (&json!(2), &json!(2), &json!("stop")));
+            assert!(w.seen.contains(&json!({"call": 3})) && w.seen.contains(&json!({"call": 4})));
+        }
+        std::fs::remove_file(&path).unwrap();
+        // A camera that wants the other form of the start. What it sends for the first form is not shown.
+        if chrono::Local::now().offset().local_minus_utc() != 0 {
+            { let mut w = world.lock().unwrap(); w.card = 2; w.played.clear(); }
+            card.video(name, open).unwrap_or_else(|e| panic!("{}", e.text));
+            assert_eq!(world.lock().unwrap().played.iter().filter(|p| p.is_object()).count(), 2);
+        }
+        assert!(card.video("card_../x.mp4", open).is_err());
+        assert_eq!(std::fs::read_dir(dir.join("card-videos")).unwrap().flatten().filter(|f| f.path().extension().is_none_or(|e| e != "mp4")).count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn cloud_videos() {

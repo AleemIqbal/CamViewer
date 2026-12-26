@@ -206,8 +206,47 @@ fn trak(p: &Params, duration: u32, tables: &[Vec<u8>]) -> Vec<u8> {
 fn mvhd(duration: u32) -> Vec<u8> {
     let mut v = w32(&[0, 0, 0, SCALE, duration, 0x10000, 0x0100_0000, 0, 0]);
     v.extend(w32(&MATRIX));
-    v.extend(w32(&[0, 0, 0, 0, 0, 0, 2]));
+    v.extend(w32(&[0, 0, 0, 0, 0, 0, 3]));
     bx(b"mvhd", &[&v])
+}
+
+/// Which samples there are, how long each lasts and where it is.
+fn index(samples: &[Sample]) -> (u32, Vec<Vec<u8>>) {
+    let n = samples.len() as u32;
+    let total = samples.iter().map(|s| s.duration as u64).sum::<u64>().min(u32::MAX as u64) as u32;
+    let mut stts: Vec<[u32; 2]> = vec![];
+    for s in samples {
+        match stts.last_mut() { Some(l) if l[1] == s.duration => l[0] += 1, _ => stts.push([1, s.duration]) }
+    }
+    let mut offsets = w32(&[0, n]);
+    for s in samples { offsets.extend(s.at.to_be_bytes()) }
+    (total, vec![
+        bx(b"stts", &[&w32(&[0, stts.len() as u32]), &w32(&stts.concat())]),
+        bx(b"stsc", &[&w32(&[0, 1, 1, 1, 1])]),
+        bx(b"stsz", &[&w32(&[0, 0, n]), &w32(&samples.iter().map(|s| s.size).collect::<Vec<_>>())]),
+        bx(b"co64", &[&offsets]),
+    ])
+}
+fn sound_trak(s: &Sound) -> Vec<u8> {
+    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let Some(rate) = RATES.iter().position(|r| *r == s.rate) else { return vec![] };
+    let (length, tables) = index(&s.frames);
+    // AAC-LC: 5 bits kind, 4 bits rate, 4 bits channels.
+    let setup = (2u16 << 11 | (rate as u16) << 7 | (s.channels as u16) << 3).to_be_bytes();
+    let mut esds = vec![0, 0, 0, 0, 3, 25, 0, 2, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2];
+    esds.extend(setup);
+    esds.extend([6, 1, 2]);
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, s.channels, 0, 16, 0, 0, 0, 0];
+    entry.extend((s.rate << 16).to_be_bytes());
+    let stsd = bx(b"stsd", &[&w32(&[0, 1]), &bx(b"mp4a", &[&entry, &bx(b"esds", &[&esds])])]);
+    let dinf = bx(b"dinf", &[&bx(b"dref", &[&w32(&[0, 1]), &bx(b"url ", &[&w32(&[1])])])]);
+    let minf = bx(b"minf", &[&bx(b"smhd", &[&w32(&[0, 0])]), &dinf, &bx(b"stbl", &[&stsd, &tables.concat()])]);
+    let hdlr = bx(b"hdlr", &[&w32(&[0, 0]), b"soun", &[0; 12], b"Sound\0"]);
+    let mdhd = bx(b"mdhd", &[&w32(&[0, 0, 0, s.rate, length, 0x55C4_0000])]);
+    let mut tkhd = w32(&[7, 0, 0, 2, 0, (length as u64 * SCALE as u64 / s.rate as u64).min(u32::MAX as u64) as u32, 0, 0, 0, 0x0100_0000]);
+    tkhd.extend(w32(&MATRIX));
+    tkhd.extend(w32(&[0, 0]));
+    bx(b"trak", &[&bx(b"tkhd", &[&tkhd]), &bx(b"mdia", &[&mdhd, &hdlr, &minf])])
 }
 
 /// The start of a live stream.
@@ -230,7 +269,11 @@ pub fn fragment(number: u32, time: u64, duration: u32, key: bool, data: &[u8]) -
 }
 
 /// A recording. It keeps a temporary name until it is complete.
-pub struct Writer { file: BufWriter<File>, part: PathBuf, params: Params, at: u64, samples: Vec<(u32, u32, bool)> }
+pub struct Writer { file: BufWriter<File>, part: PathBuf, params: Params, at: u64, samples: Vec<Sample>, sound: Option<Sound> }
+struct Sample { at: u64, size: u32, duration: u32, key: bool }
+/// AAC beside the pictures. Times are in samples of the sound itself.
+struct Sound { rate: u32, channels: u8, frames: Vec<Sample>, time: u64 }
+const AAC_FRAME: u32 = 1024;
 const DATA: u64 = 28 + 16;
 
 impl Writer {
@@ -242,14 +285,34 @@ impl Writer {
         file.write_all(&w32(&[1]))?;
         file.write_all(b"mdat")?;
         file.write_all(&0u64.to_be_bytes())?;
-        Ok(Writer { file, part, params, at: DATA, samples: vec![] })
+        Ok(Writer { file, part, params, at: DATA, samples: vec![], sound: None })
     }
     pub fn params(&self) -> &Params { &self.params }
     pub fn add(&mut self, data: &[u8], duration: u32, key: bool) -> std::io::Result<()> {
         self.file.write_all(data)?;
+        self.samples.push(Sample { at: self.at, size: data.len() as u32, duration, key });
         self.at += data.len() as u64;
-        self.samples.push((data.len() as u32, duration, key));
         Ok(())
+    }
+    /// One AAC frame without its header, and when it is heard, in milliseconds from the first picture.
+    pub fn add_sound(&mut self, data: &[u8], rate: u32, channels: u8, when: u64) -> std::io::Result<()> {
+        let s = self.sound.get_or_insert_with(|| Sound { rate, channels, frames: vec![], time: 0 });
+        if (s.rate, s.channels) != (rate, channels) { return Ok(()) }
+        // Where sound is missing, what follows would come too early.
+        let late = (when * rate as u64 / 1000).saturating_sub(s.time);
+        if late > rate as u64 / 5 {
+            if let Some(last) = s.frames.last_mut() { last.duration = last.duration.saturating_add(late as u32); s.time += late }
+        }
+        s.time += AAC_FRAME as u64;
+        self.file.write_all(data)?;
+        s.frames.push(Sample { at: self.at, size: data.len() as u32, duration: AAC_FRAME, key: true });
+        self.at += data.len() as u64;
+        Ok(())
+    }
+    /// Leave nothing behind.
+    pub fn discard(self) {
+        drop(self.file);
+        let _ = std::fs::remove_file(&self.part);
     }
     pub fn finish(mut self) -> std::io::Result<PathBuf> {
         if self.samples.is_empty() {
@@ -257,24 +320,11 @@ impl Writer {
             std::fs::remove_file(&self.part)?;
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no video was recorded"));
         }
-        let n = self.samples.len() as u32;
-        let total = self.samples.iter().map(|s| s.1 as u64).sum::<u64>().min(u32::MAX as u64) as u32;
-        let mut stts: Vec<[u32; 2]> = vec![];
-        for s in &self.samples {
-            match stts.last_mut() { Some(l) if l[1] == s.1 => l[0] += 1, _ => stts.push([1, s.1]) }
-        }
-        let keys: Vec<u32> = self.samples.iter().zip(1..).filter(|(s, _)| s.2).map(|(_, i)| i).collect();
-        let mut offsets = w32(&[0, n]);
-        let mut at = DATA;
-        for s in &self.samples { offsets.extend(at.to_be_bytes()); at += s.0 as u64 }
-        let tables = [
-            bx(b"stts", &[&w32(&[0, stts.len() as u32]), &w32(&stts.concat())]),
-            bx(b"stss", &[&w32(&[0, keys.len() as u32]), &w32(&keys)]),
-            bx(b"stsc", &[&w32(&[0, 1, 1, 1, 1])]),
-            bx(b"stsz", &[&w32(&[0, 0, n]), &w32(&self.samples.iter().map(|s| s.0).collect::<Vec<_>>())]),
-            bx(b"co64", &[&offsets]),
-        ];
-        self.file.write_all(&bx(b"moov", &[&mvhd(total), &trak(&self.params, total, &tables)]))?;
+        let (total, mut tables) = index(&self.samples);
+        let keys: Vec<u32> = self.samples.iter().zip(1..).filter(|(s, _)| s.key).map(|(_, i)| i).collect();
+        tables.push(bx(b"stss", &[&w32(&[0, keys.len() as u32]), &w32(&keys)]));
+        let sound = self.sound.as_ref().map_or(vec![], sound_trak);
+        self.file.write_all(&bx(b"moov", &[&mvhd(total), &trak(&self.params, total, &tables), &sound]))?;
         self.file.seek(SeekFrom::Start(DATA - 8))?;
         self.file.write_all(&(self.at - DATA + 16).to_be_bytes())?;
         self.file.flush()?;

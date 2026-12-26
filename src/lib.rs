@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+pub mod card;
 pub mod cloud;
 pub mod decode;
 pub mod http;
@@ -9,6 +10,7 @@ pub mod motion;
 pub mod mp4;
 pub mod old;
 pub mod onvif;
+pub mod person;
 pub mod replay;
 pub mod rtsp;
 pub mod scan;

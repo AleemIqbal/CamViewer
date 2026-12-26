@@ -19,7 +19,7 @@ pub(crate) const JSON_CMD: u32 = 0x38030818;
 pub(crate) const MEDIA_CMD: u32 = 0x38030820;
 const NOTIFY_CMD: u32 = 0x38030822;
 const LOGIN: u32 = 0x30106;
-const NETCHECK: u64 = 0x30200;
+pub(crate) const NETCHECK: u64 = 0x30200;
 const STREAM: u32 = 0x30202;
 const MEDIA_INFO: u64 = 0x30204;
 const AAC: u64 = 102;
@@ -103,7 +103,7 @@ pub fn audio_frame(data: &[u8], key: &Key, sequence: u32, stamp: u64) -> Vec<u8>
 /// A piece of video or sound from the camera.
 pub struct Media { pub kind: u8, pub sequence: u32, pub stamp: u64, pub data: Vec<u8> }
 const KEY_PICTURE: u8 = 1;
-const SOUND: u8 = 4;
+pub(crate) const SOUND: u8 = 4;
 
 /// The 32-byte header is encrypted. It says how much of what follows is: after `skip` plain bytes, stretches of
 /// `chunk` encrypted bytes alternate with `gap` plain ones. Sound has a single stretch at its start.
@@ -186,7 +186,7 @@ impl Peer {
         sock.write_all(&all)
     }
     /// Through V380 the camera keeps a viewer's place for a while, and refuses the next one, unless told that this one left.
-    fn leave(&self, sock: &mut TcpStream) {
+    pub(crate) fn leave(&self, sock: &mut TcpStream) {
         if self.relayed && self.write(sock, GOODBYE, &[], 0).is_ok() { std::thread::sleep(Duration::from_millis(50)) }
         let _ = sock.shutdown(Shutdown::Both);
     }
@@ -272,7 +272,7 @@ fn open(host: &str) -> Res<TcpStream> {
         crate::link::reason(&format!("Cannot reach the camera's V380 service on port {PORT}."))))
 }
 
-fn write_message(sock: &mut TcpStream, peer: &Peer, method: u32, params: Value, magic: u8) -> Res<u64> {
+pub(crate) fn write_message(sock: &mut TcpStream, peer: &Peer, method: u32, params: Value, magic: u8) -> Res<u64> {
     let ident = u32::from_le_bytes(random()) as u64 % 999_999 + 10;
     let body = json!({"id": ident, "method_id": method, "chn": 1, "ts": now(), "params": params}).to_string();
     peer.write(sock, JSON_CMD, &seal(body.as_bytes(), &peer.key), magic)?;
@@ -326,7 +326,7 @@ impl Session {
                     continue;
                 }
                 let mut inbox = shared.inbox.lock().unwrap();
-                if inbox.messages.len() > 20 { inbox.messages.pop_front(); }
+                if inbox.messages.len() > 100 { inbox.messages.pop_front(); }
                 inbox.messages.push_back(message);
                 shared.ready.notify_all();
             }
@@ -339,7 +339,7 @@ impl Session {
     pub fn send(&self, method: u32, params: Value) -> Res<u64> {
         write_message(&mut self.link.sock.lock().unwrap(), &self.link.peer, method, params, 0)
     }
-    fn wait(&self, matches: impl Fn(&Value) -> bool) -> Res<Value> {
+    pub(crate) fn wait(&self, matches: impl Fn(&Value) -> bool) -> Res<Value> {
         let end = Instant::now() + Duration::from_secs(6);
         let mut inbox = self.link.inbox.lock().unwrap();
         loop {
@@ -453,7 +453,7 @@ fn watch(sock: &mut TcpStream, peer: &Peer, quality: u8, stop: &AtomicBool, sink
 }
 
 /// V380's own numbers for sound formats.
-fn sound_format(codec: Option<u64>, rate: Option<u64>, channels: Option<u64>) -> Option<Audio> {
+pub(crate) fn sound_format(codec: Option<u64>, rate: Option<u64>, channels: Option<u64>) -> Option<Audio> {
     let channels = channels.unwrap_or(1).clamp(1, 2) as u8;
     let code = match codec? {
         AAC => return Some(Audio::Aac { rate: rate.unwrap_or(16000) as u32, channels }),
@@ -559,7 +559,9 @@ const CHUNK: usize = 505;           // samples in one ADPCM block
 
 impl Talk {
     pub fn new(host: &str, password: &str, mode: Mode) -> Res<Talk> {
-        let session = Session::new(host, password, LIVE)?;
+        Self::over(host, password, Session::new(host, password, LIVE)?, mode)
+    }
+    pub fn over(host: &str, password: &str, session: Session, mode: Mode) -> Res<Talk> {
         let ability = session.request(ABILITY, json!({}))?["data"].take();
         let mut talk = Talk { host: host.into(), password: password.into(), session, codec: "V380", siren: None,
             adpcm: None, double: false, last: 0, pending: vec![], sequence: 0 };
