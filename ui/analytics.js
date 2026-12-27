@@ -35,7 +35,7 @@ async function alerts(on) {
 }
 function notificationRow(s){
   return toggle("Background alerts",window.phone?.monitor?
-    "Receive alerts for enabled recordings. Keeps cameras connected until stopped and uses battery and data.":"Show Windows alerts for enabled recording rules while CamViewer runs.",
+    "Receive alerts for enabled recordings. Keeps cameras connected until stopped and uses battery and data.":mac ? "Show Mac notifications for enabled recording rules while CamViewer runs. Allow them when macOS asks, or later in System Settings, Notifications." : "Show Windows alerts for enabled recording rules while CamViewer runs.",
     window.phone?.monitoring?.() ?? s.notifications,alerts);
 }
 window.cameraExtras=audioOnly=>{
@@ -44,7 +44,7 @@ window.cameraExtras=audioOnly=>{
     box.replaceChildren(toggle("Record camera audio",s.has_audio===false?"No supported audio. Check Settings → Sound.":"Include the camera microphone in manual and motion clips.",s.audio,on=>save({audio:on})));
     if(!audioOnly){
       box.prepend(heading("Recordings and alerts"));
-      if(s.desktop)box.append(toggle("Share PC recordings","All paired devices can view and download this PC’s local clips.",s.sharing,on=>save({sharing:on})));
+      if(s.desktop)box.append(toggle("Share PC recordings","All paired devices can view and download this "+(mac ? "Mac" : "PC")+"’s local clips.",s.sharing,on=>save({sharing:on})));
       if(s.desktop || window.phone?.monitor)box.append(notificationRow(s));
     }
   },e=>box.replaceChildren(note(e.message)));

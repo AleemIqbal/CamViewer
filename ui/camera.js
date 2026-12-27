@@ -486,7 +486,6 @@ const SECTIONS = {
       b => confirm("Restart the camera now?") && attempt(b,() => act("reboot"),null,"Camera is restarting"),{className:"danger"}))]],
 };
 // Settings of CamViewer itself. They work without the camera.
-const mac = /Macintosh/.test(navigator.userAgent);
 let background = null;
 function appSwitch(title,hint,on,change) {
   const input = el("input",{type:"checkbox",className:"switch",checked:on});

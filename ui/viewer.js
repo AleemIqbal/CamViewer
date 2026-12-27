@@ -462,7 +462,7 @@ async function servers() {
     const spare = [pair.home && "your home PC",v380.on && v380.chosen && "V380"].filter(Boolean).join(", then ");
     const rows = [
       ["local","link","Directly to the camera on your network"+(spare ? ". If it can’t be reached: "+spare : ""),true],
-      ["home","home",pair.home ? "Through "+pair.home : pair.can_host ? "Not paired. Pair a phone, or connect this PC to the one at home" : "Not paired. Set up with a code from your home PC",!!pair.home],
+      ["home","home",pair.home ? "Through "+pair.home : pair.can_host ? "Not paired. Pair a phone, or connect this "+(mac ? "Mac" : "PC")+" to the one at home" : "Not paired. Set up with a code from your home PC",!!pair.home],
       ["v380","image",v380.ended ? "V380 ended the sign-in. Sign in again" : v380.signed_in ? "Signed in as "+v380.account+". Shows the smaller picture" : "Not signed in. Set up with your V380 account",v380.signed_in && !v380.ended]];
     for (const [to,icon,detail,ready] of rows) {
       const row = document.createElement("button"), text = document.createElement("span"), small = document.createElement("small");

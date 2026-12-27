@@ -11,6 +11,20 @@ fn view(data: &[u8], width: usize, height: usize, stride: usize, rows: usize, co
     View { small: crate::motion::shrink(data, width, height, stride), columns: width / 8, whole }
 }
 
+/// The Mac hands out brightness and colour apart, each with its own row length. Put them together as `Picture` wants them.
+#[cfg(any(test, target_os = "macos"))]
+fn join(light: &[u8], stride: usize, colour: &[u8], colour_stride: usize, rows: usize) -> Vec<u8> {
+    let half = rows.div_ceil(2);
+    let mut out = Vec::with_capacity(stride * (rows + half));
+    out.extend(&light[..stride * rows]);
+    for row in colour.chunks(colour_stride).take(half) {
+        let end = out.len() + stride;
+        out.extend(&row[..row.len().min(stride)]);
+        out.resize(end, 128);
+    }
+    out
+}
+
 #[cfg(windows)]
 mod system {
     use super::*;
@@ -119,6 +133,7 @@ pub fn free_space(folder: &Path) -> u64 {
 
 #[cfg(target_os = "macos")]
 mod system {
+    use super::*;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     type Ref = *const c_void;
@@ -167,13 +182,25 @@ mod system {
     struct Held(Ref);
     impl Drop for Held { fn drop(&mut self) { if !self.0.is_null() { unsafe { CFRelease(self.0) } } } }
 
-    extern "C" fn picture(_: *mut c_void, view: *mut c_void, status: i32, _: u32, picture: Ref, _: Time, _: Time) {
-        if status != 0 || picture.is_null() || view.is_null() { return }
+    struct Seen { want: Want, view: Option<View> }
+    extern "C" fn picture(_: *mut c_void, seen: *mut c_void, status: i32, _: u32, picture: Ref, _: Time, _: Time) {
+        if status != 0 || picture.is_null() || seen.is_null() { return }
         unsafe {
             if CVPixelBufferLockBaseAddress(picture, 1) != 0 { return }
             let (at, stride) = (CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBytesPerRowOfPlane(picture, 0));
             let (width, height) = (CVPixelBufferGetWidthOfPlane(picture, 0), CVPixelBufferGetHeightOfPlane(picture, 0));
-            if !at.is_null() { *(view as *mut Option<Vec<u8>>) = Some(crate::motion::shrink(std::slice::from_raw_parts(at, stride * height), width, height, stride)) }
+            if !at.is_null() {
+                let seen = &mut *(seen as *mut Seen);
+                let light = std::slice::from_raw_parts(at, stride * height);
+                let mut made = view(light, width, height, stride, height, Colour::Pairs, Want::Small);
+                if seen.want == Want::Whole {
+                    let (at, own, rows) = (CVPixelBufferGetBaseAddressOfPlane(picture, 1), CVPixelBufferGetBytesPerRowOfPlane(picture, 1), CVPixelBufferGetHeightOfPlane(picture, 1));
+                    let (colour, data) = if at.is_null() || own == 0 { (Colour::None, light.to_vec()) }
+                        else { (Colour::Pairs, join(light, stride, std::slice::from_raw_parts(at, own * rows), own, height)) };
+                    made.whole = Some(Picture { data, width, height, stride, rows: height, colour });
+                }
+                seen.view = Some(made);
+            }
             CVPixelBufferUnlockBaseAddress(picture, 1);
         }
     }
@@ -213,7 +240,7 @@ mod system {
             self.session = Held(session);
             Ok(())
         }
-        pub fn decode(&mut self, data: &[u8], _: u64, wanted: bool) -> Result<Option<Vec<u8>>, String> {
+        pub fn decode(&mut self, data: &[u8], _: u64, want: Want) -> Result<Option<View>, String> {
             let (sets, pictures): (Vec<&[u8]>, Vec<&[u8]>) = units(data).into_iter().partition(|u| self.is_set(u));
             if !sets.is_empty() && self.sets != sets {
                 self.sets = sets.iter().map(|s| s.to_vec()).collect();
@@ -223,7 +250,7 @@ mod system {
             if self.session.0.is_null() || pictures.is_empty() { return Ok(None) }
             let mut all = Vec::with_capacity(data.len());
             for p in pictures { all.extend((p.len() as u32).to_be_bytes()); all.extend(p) }
-            let mut view: Option<Vec<u8>> = None;
+            let mut seen = Seen { want, view: None };
             unsafe {
                 let (mut block, mut sample, size) = (null(), null(), all.len());
                 let made = CMBlockBufferCreateWithMemoryBlock(null(), all.as_mut_ptr().cast(), size, kCFAllocatorNull, null(), 0, size, 0, &mut block);
@@ -232,13 +259,13 @@ mod system {
                 let made = CMSampleBufferCreateReady(null(), block.0, self.format.0, 1, 0, null(), 1, &size, &mut sample);
                 let sample = Held(sample);
                 if made != 0 { return Err(format!("decoder stopped ({made})")) }
-                // Returns once the picture is done, so `all` and `view` outlive their use.
-                let status = VTDecompressionSessionDecodeFrame(self.session.0, sample.0, if wanted { 0 } else { HIDE }, (&raw mut view).cast(), null_mut());
+                // Returns once the picture is done, so `all` and `seen` outlive their use.
+                let status = VTDecompressionSessionDecodeFrame(self.session.0, sample.0, if want == Want::Nothing { HIDE } else { 0 }, (&raw mut seen).cast(), null_mut());
                 VTDecompressionSessionWaitForAsynchronousFrames(self.session.0);
                 // One damaged picture is no reason to stop: the next whole one repairs it.
                 if status != 0 && status != DAMAGED { return Err(format!("decoder stopped ({status})")) }
             }
-            Ok(view)
+            Ok(seen.view)
         }
     }
     impl Drop for Decoder { fn drop(&mut self) { self.stop() } }
@@ -246,6 +273,7 @@ mod system {
 
 #[cfg(target_os = "android")]
 mod system {
+    use super::*;
     use std::ffi::{c_char, c_void};
     #[repr(C)] #[derive(Default)]
     struct Info { offset: i32, size: i32, time: i64, flags: u32 }
@@ -335,6 +363,22 @@ pub use system::Decoder;
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
+    #[test]
+    fn joined_planes_keep_their_colours() {
+        use super::*;
+        // 4 by 4 dots, rows of 6 for brightness, and of 8 or 4 for colour. 0xEE is filling.
+        let light: Vec<u8> = (0..4).flat_map(|y| [100 + y, 101, 102, 103, 0xEE, 0xEE]).collect();
+        for own in [8, 4] {
+            let colour: Vec<u8> = (0..2).flat_map(|y| { let mut row = vec![10 + y, 20, 30 + y, 40]; row.resize(own, 0xEE); row }).collect();
+            let data = join(&light, 6, &colour, own, 4);
+            assert_eq!(data.len(), 6 * 6);
+            assert_eq!((&data[..24], &data[24..28], &data[30..34]), (&light[..], &[10, 20, 30, 40][..], &[11, 20, 31, 40][..]));
+            let whole = Picture { data, width: 4, height: 4, stride: 6, rows: 4, colour: Colour::Pairs };
+            let flat = |l: u8, u: u8, v: u8| Picture { data: vec![l, l, l, l, u, v], width: 2, height: 2, stride: 2, rows: 2, colour: Colour::Pairs }.at(0, 0);
+            assert_eq!((whole.at(0, 0), whole.at(3, 3)), (flat(100, 10, 20), flat(103, 31, 40)));
+        }
+        assert_eq!(join(&[1; 6], 2, &[2; 4], 2, 3).len(), 10, "an odd number of rows");
+    }
     #[test]
     fn h265() {
         let clip = crate::mp4::tests::h265_clip();

@@ -8,7 +8,7 @@ O=target/mac; ID=com.camviewer.app
 W="$(mktemp -d)"; trap 'hdiutil detach -quiet "$W/check" 2>/dev/null || true; rm -rf "$W"' EXIT
 mkdir "$W/image" "$W/check"; APP="$W/image/CamViewer.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-cargo build --release --bin CamViewer --target x86_64-apple-darwin --target aarch64-apple-darwin
+cargo build --release --locked --bin CamViewer --target x86_64-apple-darwin --target aarch64-apple-darwin
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create -output "$APP/Contents/MacOS/CamViewer" target/{x86_64,aarch64}-apple-darwin/release/CamViewer
 cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
@@ -27,6 +27,10 @@ cat > "$APP/Contents/Info.plist" <<P
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSDownloadsFolderUsageDescription</key><string>CamViewer saves snapshots and the videos you download there.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>CamViewer keeps recordings there if you choose a folder in it.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>CamViewer keeps recordings there if you choose a folder on it.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>CamViewer keeps recordings there if you choose this drive.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>CamViewer keeps recordings there if you choose this drive.</string>
   <key>NSMicrophoneUsageDescription</key><string>CamViewer sends your voice to the camera's speaker while you use Speak.</string>
   <key>NSLocalNetworkUsageDescription</key><string>CamViewer finds and shows the cameras on your home network.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>

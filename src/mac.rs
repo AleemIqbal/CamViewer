@@ -1,5 +1,6 @@
 //! The Mac window, its menus and the icon in the menu bar.
 use block2::{Block, RcBlock};
+use crate::system_mac;
 use camviewer::app::App;
 use camviewer::util::*;
 use objc2::rc::Retained;
@@ -253,6 +254,17 @@ pub fn run() -> Result<(), Failed> {
     if quiet { events.set_activation_policy(ActivationPolicy::Accessory) }
     let send = events.create_proxy();
     listen(&folder, send.clone());
+    let clicked = Mutex::new(send.clone());
+    system_mac::listen(Box::new(move || { let _ = clicked.lock().unwrap().send_event("show".into()); }));
+    let _ = camviewer::alerts::DESKTOP.set(Box::new(|text: String| system_mac::tell("CamViewer • Motion event", &text)));
+    let _ = camviewer::alerts::ALLOW.set(Box::new(system_mac::allow));
+    // The page asks for a folder on another thread, and the Mac shows its picker only on this one.
+    let (asked, waiting) = std::sync::mpsc::channel();
+    let browse = Mutex::new((asked, send.clone()));
+    let _ = camviewer::storage::PICKER.set(Box::new(move |answer: std::sync::mpsc::Sender<Option<String>>| {
+        let to = browse.lock().unwrap();
+        if to.0.send(answer).is_ok() { let _ = to.1.send_event("browse".into()); }
+    }));
     let picked = Mutex::new(send.clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| { let _ = picked.lock().unwrap().send_event(e.id.0); }));
     let screen = events.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor()));
@@ -303,6 +315,7 @@ pub fn run() -> Result<(), Failed> {
                 // The Mac itself resizes the small window by its edges.
                 m if m.starts_with("move-") && before.is_some() => { let _ = window.drag_window(); }
                 "chrome" => open_chrome(&address),
+                "browse" => while let Ok(answer) = waiting.try_recv() { system_mac::pick_folder(answer) },
                 "show" => {
                     if view.is_none() { view = page(&window, &address, send.clone()).ok() }
                     // Without its page the window would stay empty: say so instead.

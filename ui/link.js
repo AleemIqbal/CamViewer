@@ -69,7 +69,7 @@ function draw(given) {
   if (given) joining = true;
   // A PC is normally the one at home, but a laptop can also be the one that is away.
   const guest = !status.can_host || joining || status.home;
-  const swap = !status.can_host || status.home ? [] : [button(joining ? "This is my home PC" : "This PC is the one away from home",() => { joining = !joining; draw(); },"swap")];
+  const swap = !status.can_host || status.home ? [] : [button(joining ? "This is my home "+(mac ? "Mac" : "PC") : "This "+(mac ? "Mac" : "PC")+" is the one away from home",() => { joining = !joining; draw(); },"swap")];
   body.replaceChildren(...(guest ? guestPart(given) : hostPart()),...swap,
     note(status.can_host || status.home ? "The connection is encrypted between your devices. If they can’t reach each other directly, a public relay passes the encrypted data on and can’t read it."
       : "Pairing uses the internet but no V380 servers."));
@@ -78,7 +78,7 @@ function draw(given) {
 // ---------- V380's servers: only after the user signs in ----------
 const cloud = $("#v380"), last = $("#v380Body");
 let v380 = null;
-const system = window.phone ? "this phone" : /Macintosh/.test(navigator.userAgent) ? "your Mac’s Keychain" : "your Windows account";
+const system = window.phone ? "this phone" : mac ? "your Mac’s Keychain" : "your Windows account";
 const send = (path,body) => async () => { v380 = await api("/api/v380/"+path,body); drawV380(); };
 async function signedIn() {
   drawV380(); toast("Signed in to V380");

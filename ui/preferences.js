@@ -43,7 +43,7 @@ function storage(){
     const showPath=()=>{
       const base=path.value.trim().replace(/[\\/]+$/,"");
       const sub=!s.desktop && subfolder.value.trim()?"/"+subfolder.value.trim():"";
-      destination.textContent=base?"Save to "+(base===s.path||base.endsWith("CamViewer Recordings")?base:base+sub+(s.desktop?"\\":"/")+"CamViewer Recordings"):"CamViewer creates a dedicated CamViewer Recordings folder here.";
+      destination.textContent=base?"Save to "+(base===s.path||base.endsWith("CamViewer Recordings")?base:base+sub+(s.desktop && !mac?"\\":"/")+"CamViewer Recordings"):"CamViewer creates a dedicated CamViewer Recordings folder here.";
     };
     path.oninput=subfolder.oninput=showPath;
     const save=body=>run(async()=>{

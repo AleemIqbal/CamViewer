@@ -602,7 +602,7 @@ impl App {
                 }).collect();
                 r.json(200,&json!({"id":id,"options":Self::options(&c,&id),"monitors":monitors,
                     "audio":c.get("local_audio")==Some(&json!(true)), "has_audio":self.live.has_audio(),
-                    "notifications":crate::alerts::ENABLED.load(Ordering::Relaxed),"desktop":cfg!(windows),
+                    "notifications":crate::alerts::ENABLED.load(Ordering::Relaxed),"desktop":crate::DESKTOP,
                     "sharing":c.get("share_clips")==Some(&json!(true)), "paired":self.link.paired(),
                     "canMonitor":self.server(&c)!="v380"}))
             }
@@ -1060,7 +1060,7 @@ impl App {
                 }
                 Ok(done)
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             "/api/storage/browse" => crate::storage::browse(),
             "/api/storage" => {
                 let folder=self.storage.prepare(b)?;
@@ -1100,6 +1100,7 @@ impl App {
                 self.save(&new)?;
                 *c=new;
                 self.watch_for(&c);
+                if b["notifications"]==true { if let Some(ask)=crate::alerts::ALLOW.get() {ask()} }
                 if b["reset"]==true {self.motion.clear_heat();}
                 Ok(done)
             }

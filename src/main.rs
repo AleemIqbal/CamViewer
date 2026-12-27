@@ -10,6 +10,8 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
+mod system_mac;
+#[cfg(target_os = "macos")]
 fn main() {
     if let Err(e) = mac::run() { mac::ask("CamViewer could not start.", &e.to_string(), &["OK"]); }
 }

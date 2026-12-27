@@ -235,7 +235,7 @@ impl Link {
         // Show the code once this PC can be found from other networks.
         if !self.local {
             runtime().block_on(async { timeout(Duration::from_secs(12), self.endpoint().await?.online()).await
-                .map_err(|_| other("This PC cannot be reached from other networks right now. Check its internet connection.")) })?;
+                .map_err(|_| other("This computer cannot be reached from other networks right now. Check its internet connection.")) })?;
         }
         self.state().code = Some(Code { secret, made: Instant::now(), tries: 0 });
         Ok(write_code(&id, &secret))

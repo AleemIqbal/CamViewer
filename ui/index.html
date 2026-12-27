@@ -861,6 +861,7 @@ img:not(.loaded){visibility:hidden}
 document.addEventListener("load",e=>{ if (e.target instanceof HTMLImageElement && e.target.naturalWidth) e.target.classList.add("loaded"); },true);
 document.addEventListener("error",e=>{ if (e.target instanceof HTMLImageElement) e.target.classList.remove("loaded"); },true);
 const $ = (s) => document.querySelector(s);
+const mac = /Macintosh/.test(navigator.userAgent);
 const api = async (path, body, keepalive = false) => {
   const r = await fetch(path, body === undefined ? {} : {
     method: "POST", keepalive, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });

@@ -42,18 +42,18 @@ impl Storage {
         let free=crate::decode::free_space(info);
         json!({"path":active,"default":active==self.default,"previous":self.all().len()-1,
             "free":(free!=u64::MAX).then_some(free),"available":info.is_dir(),
-            "desktop":cfg!(windows),"roots":roots()})
+            "desktop":crate::DESKTOP,"roots":roots()})
     }
     pub fn prepare(&self,b:&Value)->Res<PathBuf>{
         let folder=if b["default"]==true {self.default.clone()} else {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let parent={
                 let raw=b["path"].as_str().unwrap_or("").trim();
                 let p=PathBuf::from(raw);
                 if !p.is_absolute() || !p.is_dir() {return Err(bad("Choose an existing folder with a full path."))}
                 p
             };
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let parent={
                 let raw=b["path"].as_str().unwrap_or("");
                 let mut p=roots().into_iter().find(|p|p==std::path::Path::new(raw)).ok_or_else(||bad("Choose an available device storage location."))?;
@@ -95,7 +95,7 @@ fn roots()->Vec<PathBuf> {crate::android::recording_roots()}
 #[cfg(not(target_os="android"))]
 fn roots()->Vec<PathBuf> {vec![]}
 
-#[cfg(all(test,windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
     #[test]
@@ -128,6 +128,16 @@ mod tests {
     }
 }
 
+/// The Mac shows its folder picker on the main thread. The window sets this, and sends the answer.
+#[cfg(target_os = "macos")]
+pub static PICKER: std::sync::OnceLock<Box<dyn Fn(std::sync::mpsc::Sender<Option<String>>) + Send + Sync>> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+pub fn browse() -> Res<Value> {
+    let pick = PICKER.get().ok_or_else(|| other("Folder browser unavailable. Enter a path instead."))?;
+    let (send, answer) = std::sync::mpsc::channel();
+    pick(send);
+    answer.recv().map(|path| json!({"path": path})).map_err(|_| other("Cannot open folder browser. Enter a path instead."))
+}
 #[cfg(windows)]
 pub static OWNER:std::sync::OnceLock<isize>=std::sync::OnceLock::new();
 #[cfg(windows)]
