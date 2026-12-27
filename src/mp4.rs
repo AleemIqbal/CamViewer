@@ -227,7 +227,31 @@ fn index(samples: &[Sample]) -> (u32, Vec<Vec<u8>>) {
         bx(b"co64", &[&offsets]),
     ])
 }
+// Fixed 256-sample blocks, verbatim subframe, 16 bits, mono, 8 kHz.
+fn flac_frame(number:u32, samples:&[u8])->Vec<u8> {
+    let mut frame=vec![0xff,0xf8,0x84,0x08];
+    let bytes=match number {0..=127=>1,128..=2047=>2,2048..=65535=>3,65536..=2097151=>4,2097152..=67108863=>5,_=>6};
+    if bytes==1 {frame.push(number as u8)} else {
+        frame.push((0xffu8<<(8-bytes)) | (number>>(6*(bytes-1))) as u8);
+        for i in (0..bytes-1).rev() {frame.push(0x80 | ((number>>(6*i)) as u8&63));}
+    }
+    let mut header=0u8;
+    for byte in &frame {
+        header^=byte;
+        for _ in 0..8 {header=(header<<1)^if header&128!=0 {7}else{0}}
+    }
+    frame.extend([header,2]);
+    for pair in samples.chunks_exact(2){frame.extend([pair[1],pair[0]]);}
+    let mut check=0u16;
+    for &byte in &frame {
+        check^=(byte as u16)<<8;
+        for _ in 0..8 {check=(check<<1)^if check&0x8000!=0 {0x8005}else{0}}
+    }
+    frame.extend(check.to_be_bytes());
+    frame
+}
 fn sound_trak(s: &Sound) -> Vec<u8> {
+    if s.frames.is_empty() {return vec![]}
     const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
     let Some(rate) = RATES.iter().position(|r| *r == s.rate) else { return vec![] };
     let (length, tables) = index(&s.frames);
@@ -238,7 +262,14 @@ fn sound_trak(s: &Sound) -> Vec<u8> {
     esds.extend([6, 1, 2]);
     let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, s.channels, 0, 16, 0, 0, 0, 0];
     entry.extend((s.rate << 16).to_be_bytes());
-    let stsd = bx(b"stsd", &[&w32(&[0, 1]), &bx(b"mp4a", &[&entry, &bx(b"esds", &[&esds])])]);
+    let codec=if s.pcm.is_some() {
+        // FullBox, last metadata block, STREAMINFO, 34 bytes of stream description.
+        let mut info=vec![0,0,0,0,0x80,0,0,34,1,0,1,0,0,0,0,0,0,0];
+        info.extend(((8000u64<<44)|(15<<36)|s.time).to_be_bytes());
+        info.extend([0;16]);
+        bx(b"fLaC",&[&entry,&bx(b"dfLa",&[&info])])
+    }else{bx(b"mp4a", &[&entry, &bx(b"esds", &[&esds])])};
+    let stsd = bx(b"stsd", &[&w32(&[0, 1]), &codec]);
     let dinf = bx(b"dinf", &[&bx(b"dref", &[&w32(&[0, 1]), &bx(b"url ", &[&w32(&[1])])])]);
     let minf = bx(b"minf", &[&bx(b"smhd", &[&w32(&[0, 0])]), &dinf, &bx(b"stbl", &[&stsd, &tables.concat()])]);
     let hdlr = bx(b"hdlr", &[&w32(&[0, 0]), b"soun", &[0; 12], b"Sound\0"]);
@@ -269,10 +300,10 @@ pub fn fragment(number: u32, time: u64, duration: u32, key: bool, data: &[u8]) -
 }
 
 /// A recording. It keeps a temporary name until it is complete.
-pub struct Writer { file: BufWriter<File>, part: PathBuf, params: Params, at: u64, samples: Vec<Sample>, sound: Option<Sound> }
+pub struct Writer { ticks:u64, file: BufWriter<File>, part: PathBuf, params: Params, at: u64, samples: Vec<Sample>, sound: Option<Sound> }
 struct Sample { at: u64, size: u32, duration: u32, key: bool }
 /// AAC beside the pictures. Times are in samples of the sound itself.
-struct Sound { rate: u32, channels: u8, frames: Vec<Sample>, time: u64 }
+struct Sound { pcm:Option<Vec<u8>>, rate: u32, channels: u8, frames: Vec<Sample>, time: u64 }
 const AAC_FRAME: u32 = 1024;
 const DATA: u64 = 28 + 16;
 
@@ -285,8 +316,39 @@ impl Writer {
         file.write_all(&w32(&[1]))?;
         file.write_all(b"mdat")?;
         file.write_all(&0u64.to_be_bytes())?;
-        Ok(Writer { file, part, params, at: DATA, samples: vec![], sound: None })
+        Ok(Writer { ticks:0, file, part, params, at: DATA, samples: vec![], sound: None })
     }
+    pub fn frame(&mut self, f:&crate::live::Frame) -> std::io::Result<()> {
+        let when=self.ticks*1000/SCALE as u64;
+        self.add(&f.data, f.duration, f.key)?;
+        for packet in &f.sound {
+            match packet {
+                crate::live::AudioPacket::Aac{data,rate,channels}=>self.add_sound(data,*rate,*channels,when)?,
+                crate::live::AudioPacket::Pcm(data)=>self.add_pcm(data)?,
+            }
+        }
+        self.ticks+=f.duration as u64;
+        Ok(())
+    }
+    // Cameras without AAC already supply decoded 8 kHz mono samples for Listen.
+    // Store those samples in lossless FLAC frames with no external codec or subprocess.
+    fn add_pcm(&mut self,data:&[u8])->std::io::Result<()> {
+        let s=self.sound.get_or_insert_with(||Sound{pcm:Some(Vec::new()),rate:8000,channels:1,frames:vec![],time:0});
+        let Some(samples)=s.pcm.as_mut() else {return Ok(())};
+        samples.extend_from_slice(data);
+        let mut frames=samples.chunks_exact(512);
+        for samples in &mut frames {
+            let block=flac_frame(s.frames.len() as u32,samples);
+            self.file.write_all(&block)?;
+            s.frames.push(Sample{at:self.at,size:block.len() as u32,duration:256,key:true});
+            self.at+=block.len() as u64;
+            s.time+=256;
+        }
+        let used=samples.len()-frames.remainder().len();
+        samples.drain(..used);
+        Ok(())
+    }
+    pub fn seconds(&self)->f64 {self.ticks as f64/SCALE as f64}
     pub fn params(&self) -> &Params { &self.params }
     pub fn add(&mut self, data: &[u8], duration: u32, key: bool) -> std::io::Result<()> {
         self.file.write_all(data)?;
@@ -296,8 +358,8 @@ impl Writer {
     }
     /// One AAC frame without its header, and when it is heard, in milliseconds from the first picture.
     pub fn add_sound(&mut self, data: &[u8], rate: u32, channels: u8, when: u64) -> std::io::Result<()> {
-        let s = self.sound.get_or_insert_with(|| Sound { rate, channels, frames: vec![], time: 0 });
-        if (s.rate, s.channels) != (rate, channels) { return Ok(()) }
+        let s = self.sound.get_or_insert_with(|| Sound { pcm:None, rate, channels, frames: vec![], time: 0 });
+        if s.pcm.is_some() || (s.rate, s.channels) != (rate, channels) { return Ok(()) }
         // Where sound is missing, what follows would come too early.
         let late = (when * rate as u64 / 1000).saturating_sub(s.time);
         if late > rate as u64 / 5 {
@@ -373,6 +435,29 @@ pub mod tests {
         // H.264 afterwards is still told apart.
         let old = params();
         assert!(!sorter.sort(&old.sets()).params.unwrap().is_h265());
+    }
+    #[test]
+    fn local_recording_keeps_aac_in_preroll() {
+        let dir=std::env::temp_dir().join(format!("camviewer-{}",crate::util::hex(&crate::util::random::<6>())));
+        let mut w=Writer::new(&dir,"rec_x",params()).unwrap();
+        let frame=crate::live::Frame{seq:1,time:0,duration:5760,key:true,at:std::time::Instant::now(),data:vec![0,1,2,3],
+            sound:vec![crate::live::AudioPacket::Aac{data:vec![1,2,3,4],rate:16000,channels:1}]};
+        w.frame(&frame).unwrap();
+        let bytes=std::fs::read(w.finish().unwrap()).unwrap();
+        assert!(bytes.windows(4).any(|w|w==b"mp4a"));
+        assert!(bytes.windows(4).any(|w|w==b"soun"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn pcm_audio_preserves_whole_blocks() {
+        let dir=std::env::temp_dir().join(format!("camviewer-{}",crate::util::hex(&crate::util::random::<6>())));
+        let mut w=Writer::new(&dir,"rec_pcm",params()).unwrap();
+        w.add(&[0],5760,true).unwrap();
+        w.add_pcm(&[4;510]).unwrap();w.add_pcm(&[1;514]).unwrap();
+        assert_eq!(w.sound.as_ref().unwrap().time,512);
+        let bytes=std::fs::read(w.finish().unwrap()).unwrap();
+        assert!(bytes.windows(4).any(|w|w==b"fLaC"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn recording_layout() {

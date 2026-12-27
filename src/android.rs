@@ -41,6 +41,20 @@ pub mod vault {
 
 static APP: OnceLock<Option<(Arc<App>, String)>> = OnceLock::new();
 
+pub fn recording_roots() -> Vec<std::path::PathBuf> {
+    fn query() -> Option<String> {
+        let (vm, engine)=JAVA.get()?;
+        let mut env=vm.attach_current_thread().ok()?;
+        let class:&JClass=engine.as_obj().into();
+        let raw=env.call_static_method(class,"recordingRoots","()Ljava/lang/String;",&[]).and_then(|v|v.l());
+        let Ok(raw)=raw else {let _=env.exception_clear();return None};
+        let paths=JString::from(raw);
+        let text:String=env.get_string(&paths).ok()?.into();
+        Some(text)
+    }
+    query().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_camviewer_app_Engine_start(mut env: JNIEnv, _: JClass, folder: JString) -> jstring {
     let folder: String = env.get_string(&folder).map(Into::into).unwrap_or_default();
@@ -64,5 +78,14 @@ pub extern "system" fn Java_com_camviewer_app_Engine_still(mut env: JNIEnv, _: J
     match result {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => env.new_string(e.text).map_or(std::ptr::null_mut(), |s| s.into_raw()),
+    }
+}
+
+pub fn notify(camera:&str,what:&str,picture:&[u8]) {
+    let Some((vm,engine))=JAVA.get() else {return};
+    let Ok(mut env)=vm.attach_current_thread() else {return};
+    let class:&JClass=engine.as_obj().into();
+    if let (Ok(a),Ok(b),Ok(c))=(env.new_string(camera),env.new_string(what),env.byte_array_from_slice(picture)) {
+        if env.call_static_method(class,"notifyEvent","(Ljava/lang/String;Ljava/lang/String;[B)V",&[(&a).into(),(&b).into(),(&c).into()]).is_err() {let _=env.exception_clear();}
     }
 }

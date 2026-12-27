@@ -6,13 +6,24 @@ final class Engine {
     /** Must come before the other calls: gives the engine this app's context and a private folder for the pairing. */
     private static native void prepare(android.content.Context app, String folder);
     private static boolean ready;
+    private static android.content.Context context;
+    static String recordingRoots() {
+        org.json.JSONArray roots = new org.json.JSONArray();
+        roots.put(context.getFilesDir().getAbsolutePath());
+        for (java.io.File volume : context.getExternalFilesDirs(null)) {
+            if (volume != null && volume.canWrite()) roots.put(volume.getAbsolutePath());
+        }
+        return roots.toString();
+    }
     static synchronized void ready(android.content.Context c) {
-        if (!ready) prepare(c.getApplicationContext(), c.getFilesDir().getPath());
+        context = c.getApplicationContext();
+        if (!ready) prepare(context, c.getFilesDir().getPath());
         ready = true;
     }
     /** Returns the page's address, or null if it could not start. */
     static native String start(String folder);
     static native void active(boolean on);
+    static void notifyEvent(String camera,String what,byte[] jpeg) { MonitorService.event(camera,what,jpeg); }
     /** Save one camera picture as still.mp4 in `out`. Returns null, or what went wrong. */
     static native String still(String folder, String out);
     /** Seal the saved V380 login with a key that never leaves this phone's key store. The engine calls these two. */

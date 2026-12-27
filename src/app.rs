@@ -8,6 +8,7 @@ use crate::motion::Motion;
 use crate::mp4;
 use crate::onvif::Camera;
 use crate::settings;
+use crate::{storage::Storage,sirens};
 use crate::util::*;
 use crate::v380::{Mode, Session};
 use serde_json::{json, Map, Value};
@@ -23,8 +24,11 @@ type Config = Map<String, Value>;
 type Io = std::io::Result<()>;
 const FIELDS: [&str; 8] = ["v380_number", "ip", "user", "password", "lan_password", "onvif_port", "rtsp_url", "name"];
 const HIDDEN: &str = "********";
-const PAGES: [(&str, &str, &[u8]); 9] = [
-    ("/", "text/html; charset=utf-8", include_bytes!("../ui/index.html")),
+const PAGE_HEADERS: &[(&str, &str)] = &[("Cache-Control", "no-store"), ("Content-Security-Policy",
+    "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' blob:; frame-ancestors 'none'")];
+const PAGES: [(&str, &str, &[u8]); 10] = [
+    ("/preferences.js", "text/javascript; charset=utf-8", include_bytes!("../ui/preferences.js")),
+    ("/analytics.js", "text/javascript; charset=utf-8", include_bytes!("../ui/analytics.js")),
     ("/viewer.js", "text/javascript; charset=utf-8", include_bytes!("../ui/viewer.js")),
     ("/pages.js", "text/javascript; charset=utf-8", include_bytes!("../ui/pages.js")),
     ("/camera.js", "text/javascript; charset=utf-8", include_bytes!("../ui/camera.js")),
@@ -40,6 +44,9 @@ fn defaults() -> Config {
         .as_object().unwrap().clone()
 }
 fn text(c: &Config, key: &str) -> String { c.get(key).and_then(Value::as_str).unwrap_or("").to_string() }
+fn volume_percent(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&n| n <= 100)
+}
 fn video_address(c: &Config) -> Option<Url> {
     let mut address = text(c, "rtsp_url");
     if address.is_empty() && !text(c, "ip").is_empty() { address = format!("rtsp://{}:554/live/ch00_0", text(c, "ip")) }
@@ -106,7 +113,7 @@ fn parse_clip(name: &str) -> Option<&str> {
     let mut id = "main";
     let mut tail = &rest[19..];
     if let Some(t) = tail.strip_prefix('_').filter(|t| t.len() == 6 || t.as_bytes().get(6) == Some(&b'_')) {
-        if !t[..6].bytes().all(|b| b.is_ascii_digit()) { return None }
+        if !t.as_bytes()[..6].iter().all(|b| b.is_ascii_digit()) { return None }
         tail = &t[6..];
     }
     if let Some(t) = tail.strip_prefix('_') {
@@ -120,7 +127,13 @@ pub fn clip_name(name: &str) -> bool { parse_clip(name).is_some() }
 #[derive(Default)]
 struct Controls { generation: u64, camera: Option<Camera>, error: Option<Fail>, failed: Option<Instant>, busy: bool }
 
+struct Monitor { live:Arc<Live>, worker:Arc<Motion>, address:Url }
+impl Drop for Monitor {
+    fn drop(&mut self){self.worker.shutdown(); self.live.close(); self.worker.wait_for_clip();}
+}
 pub struct App {
+    storage:Arc<Storage>,
+    monitors:Mutex<HashMap<String,Monitor>>,
     dir: PathBuf, config: Mutex<Config>, live: Arc<Live>, motion: Arc<Motion>, speaker: Arc<Speaker>, hushed: AtomicBool, siren_error: Mutex<String>,
     controls: Mutex<Controls>, connecting: Mutex<()>, settings: Mutex<()>, snapshot: Mutex<Vec<u8>>,
     key: String, port: u16, active: AtomicBool, link: Arc<Link>, cloud: Arc<Cloud>, card: crate::card::Card,
@@ -145,6 +158,17 @@ impl link::Home for App {
         })
     }
     fn camera(&self) -> Value { profile(&self.config()) }
+    fn library(&self,name:&str)->Res<(u64,Box<dyn link::Recording+Send>)>{
+        if self.config().get("share_clips")!=Some(&json!(true)) {return Err(bad("Sharing is off."))}
+        if name.is_empty(){
+            let data=self.clips().to_string().into_bytes();
+            return Ok((data.len() as u64,Box::new(std::io::Cursor::new(data))))
+        }
+        let path=self.storage.find(name).ok_or_else(||bad("Recording unavailable."))?;
+        let file=fs::File::open(path).map_err(|_|bad("Clip missing."))?;
+        let size=file.metadata().map_err(|_|bad("Recording unavailable."))?.len();
+        Ok((size,Box::new(file)))
+    }
 }
 
 /// Some cameras accept a delete and keep the position. Leave out the ones marked as deleted,
@@ -175,8 +199,9 @@ impl App {
         let port = listener.local_addr()?.port();
         let live = Live::new();
         let link = link::open(dir);
+        let storage=Storage::new(dir.join("recordings"),config.get("recording_paths"));
         let app = Arc::new(App {
-            dir: dir.into(), config: Mutex::new(config), motion: Motion::new(dir.join("recordings"), live.clone()), live,
+            monitors:Default::default(), dir: dir.into(), config: Mutex::new(config), motion: Motion::with_storage(storage.clone(), live.clone()), live,storage,
             speaker: Default::default(), hushed: AtomicBool::new(false), siren_error: Default::default(), controls: Default::default(), connecting: Mutex::new(()), settings: Mutex::new(()),
             snapshot: Default::default(), key: hex(&random::<16>()), port, active: AtomicBool::new(true), link, cloud: cloud::open(dir),
             extras: Default::default(), startup: OnceLock::new(), card: crate::card::Card::new(dir) });
@@ -200,10 +225,64 @@ impl App {
         // A phone in the background keeps no connections open. The home PC goes on serving its phones until it closes.
         if !on && !cfg!(windows) { self.link.rest() }
     }
+    fn options(c:&Config,id:&str)->crate::analytics::Options {
+        c.get("analytics").and_then(|v|v.get(id)).and_then(|v|serde_json::from_value(v.clone()).ok()).filter(crate::analytics::Options::valid).unwrap_or_default()
+    }
     fn watch_for(&self, c: &Config) {
-        let mut m = self.motion.status.lock().unwrap();
+        let (id,name)=self.view(c);
+        let active=self.is_active();
+        let audio=c.get("local_audio")==Some(&json!(true));
+        self.live.record_audio.store(audio,Ordering::Relaxed);
+        crate::alerts::ENABLED.store(c.get("notifications")==Some(&json!(true)),Ordering::Relaxed);
+        let mut all=self.monitors.lock().unwrap();
+        let mut keep=vec![];
+        if active && self.server(c)!="v380" {
+            for item in c["others"].as_array().into_iter().flatten().filter_map(Value::as_object) {
+                let key=text(item,"id");
+                let options=Self::options(c,&key);
+                if !options.monitor || key==id {continue}
+                let Some(address)=video_address(item) else {continue};
+                if all.get(&key).is_some_and(|m|m.address!=address) {all.remove(&key);}
+                let monitor=all.entry(key.clone()).or_insert_with(||{
+                    let mut url=address.clone();
+                    let spare=if let Some(prefix)=url.path.strip_suffix("/ch00_0") {
+                        url.path=format!("{prefix}/ch00_1");Some(address.clone())
+                    } else {None};
+                    let live=Live::extra(Source::Address(url,spare));
+                    let worker=Motion::worker(self.storage.clone(),live.clone());
+                    Monitor{live,worker,address}
+                });
+                monitor.live.record_audio.store(audio,Ordering::Relaxed);
+                let mut m=monitor.worker.status.lock().unwrap();
+                m.suffix=if key=="main" {String::new()} else {format!("_{key}")};
+                m.options=options; m.camera=text(item,"name");
+                keep.push(key);
+            }
+        }
+        all.retain(|k,_|keep.contains(k));
+        drop(all);
+        let mut m=self.motion.status.lock().unwrap();
+        m.options=if active {Self::options(c,&id)} else {Default::default()};
+        m.camera=name;
         let on = |key: &str| self.is_active() && c[key] == true;
         (m.on, m.people, m.siren, m.highlight) = (on("motion_clips"), c["motion_people"] == true, on("person_siren"), on("person_highlight"));
+    }
+    fn sound_id<'a>(c:&'a Config,id:&str)->&'a str {
+        c.get("siren_sounds").and_then(|v|v.get(id)).and_then(Value::as_str).unwrap_or(sirens::DEFAULT)
+    }
+    fn alarm_samples(&self)->Res<Option<Vec<i16>>>{
+        let c=self.config();
+        let sound=Self::sound_id(&c,&self.view(&c).0).to_owned();
+        drop(c);
+        sirens::samples(&self.dir,&sound)
+    }
+    fn siren_library(&self)->Value {
+        let c=self.config();
+        let (id,name)=self.view(&c);
+        let selected=Self::sound_id(&c,&id).to_owned();
+        drop(c);
+        let (sounds,selected)=sirens::list(&self.dir,&selected);
+        json!({"camera":id,"name":name,"selected":selected,"sounds":sounds})
     }
     /// Keep the camera's siren on while a person is in view.
     fn guard(&self) {
@@ -218,7 +297,11 @@ impl App {
             }
             let wanted = || self.motion.status.lock().unwrap().siren && !self.hushed.load(Ordering::Relaxed) && self.motion.someone(LEFT);
             if !wanted() || Instant::now() < wait || self.speaker.busy() { continue }
-            let result = self.place().and_then(|(h, p)| self.speaker.guard(|| crate::v380::Talk::new(&h, &p, Mode::Alarm), wanted));
+            let result = self.place().and_then(|(h, p)| {
+                let sound=self.alarm_samples()?;
+                let mode=if sound.is_some(){Mode::Speak}else{Mode::Alarm};
+                self.speaker.guard_sound(|| crate::v380::Talk::new(&h, &p, mode), wanted,sound)
+            });
             if result.is_err() { wait = Instant::now() + Duration::from_secs(20) }
             *self.siren_error.lock().unwrap() = result.err().map(|e| e.text).unwrap_or_default();
         }
@@ -332,8 +415,9 @@ impl App {
         std::thread::scope(|all| for (i, tile) in tiles.into_iter().enumerate() {
             let (send, going) = (&send, &going);
             all.spawn(move || {
-                let lease = tile.source.map(|s| Lease::new(self, &tile.id, s));
-                let live = lease.as_ref().map_or(&self.live, |l| &l.live);
+                let monitored=self.monitors.lock().unwrap().get(&tile.id).map(|m|m.live.clone());
+                let lease = tile.source.filter(|_|monitored.is_none()).map(|s| Lease::new(self, &tile.id, s));
+                let live = monitored.as_ref().unwrap_or_else(||lease.as_ref().map_or(&self.live, |l| &l.live));
                 while going() {
                     let Some((params, epoch)) = live.open(Duration::from_secs(1)) else {
                         let status = live.state().status.clone();
@@ -407,7 +491,6 @@ impl App {
             let id = self.view(c).0;
             m.suffix = if id == "main" { String::new() } else { format!("_{id}") };
         }
-        self.watch_for(c);
         self.motion.forget();
         self.cloud.use_camera(&text(c, "id"));
         for one in std::iter::once(c).chain(c["others"].as_array().into_iter().flatten().filter_map(Value::as_object)) {
@@ -417,6 +500,7 @@ impl App {
             let typed = text(one, "v380_number").trim().parse().ok().map(|device| crate::old::Account { device, user: text(one, "user"), password: text(one, "password") });
             crate::old::know(&text(one, "ip"), typed.or_else(|| self.cloud.entry_of(&text(one, "id"))));
         }
+        self.watch_for(c);
         // V380 finds the camera by its number. The address only tells one camera from another.
         self.live.set_url(if server == "v380" { Url::parse(&format!("rtsp://v380/{}", self.cloud.viewing().map_or(0, |v| v.0))) } else { video_address(c) });
         let mut controls = self.controls.lock().unwrap();
@@ -488,14 +572,41 @@ impl App {
     }
 
     fn get(self: &Arc<Self>, q: &Request, r: &mut Reply) -> Io {
+        if q.path == "/" {
+            // Restore even a muted slider before Listen or the local test can start.
+            let volume = self.config().get("local_volume").and_then(volume_percent).unwrap_or(65);
+            let page = include_str!("../ui/index.html").replace("{{local_volume}}", &volume.to_string());
+            return r.send(200, "text/html; charset=utf-8", PAGE_HEADERS, page.as_bytes());
+        }
         if let Some((_, kind, data)) = PAGES.iter().find(|p| p.0 == q.path) {
-            return r.send(200, kind, &[("Cache-Control", "no-store"), ("Content-Security-Policy",
-                "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' blob:; frame-ancestors 'none'")], data);
+            return r.send(200, kind, PAGE_HEADERS, data);
         }
         match q.path.as_str() {
             "/api/live" => self.stream(r),
             "/api/grid" => self.grid(r),
             "/api/app" => r.json(200, &self.background()),
+            "/api/storage" => r.json(200,&self.storage.describe()),
+            "/api/sirens" => r.json(200,&self.siren_library()),
+            "/api/sirens/preview" => self.answer(r,sirens::samples(&self.dir,q.get("id")).and_then(|clip|{
+                let samples=clip.ok_or_else(||bad("The camera default has no local preview."))?;
+                let raw:Vec<_>=samples.into_iter().flat_map(i16::to_le_bytes).collect();
+                Ok(json!({"pcm":b64(&raw)}))
+            })),
+            "/api/analytics" => {
+                let c=self.config();
+                let id=self.view(&c).0;
+                let monitors:Vec<_>=self.monitors.lock().unwrap().iter().map(|(key,m)|{
+                    let state=m.live.state().status.clone();
+                    let s=m.worker.status.lock().unwrap();
+                    json!({"id":key,"camera":s.camera,"state":state,"error":s.error,"saving":s.saving})
+                }).collect();
+                r.json(200,&json!({"id":id,"options":Self::options(&c,&id),"monitors":monitors,
+                    "audio":c.get("local_audio")==Some(&json!(true)), "has_audio":self.live.has_audio(),
+                    "notifications":crate::alerts::ENABLED.load(Ordering::Relaxed),"desktop":cfg!(windows),
+                    "sharing":c.get("share_clips")==Some(&json!(true)), "paired":self.link.paired(),
+                    "canMonitor":self.server(&c)!="v380"}))
+            }
+            "/api/heat" => r.json(200,&json!({"cells":self.motion.heat()})),
             "/api/status" => {
                 let controls = self.control_status();
                 let c = self.config();
@@ -503,11 +614,12 @@ impl App {
                 let camera = json!({"id": id, "name": name});
                 let configured = server == "v380" || !text(&c, "ip").is_empty() || !text(&c, "rtsp_url").is_empty();
                 drop(c);
+                let extra_saved:u32=self.monitors.lock().unwrap().values().map(|m|m.worker.status.lock().unwrap().saved).sum();
                 let m = self.motion.status.lock().unwrap().clone();
                 let s = self.live.state();
                 let out = json!({"video": s.status, "fps": (s.fps * 10.).round() / 10., "recording": s.recording.is_some(),
                     "record_error": s.record_error, "configured": configured, "server": server, "route": if self.cloud.active() { "v380" } else { self.link.route() }, "controls": controls, "camera": camera,
-                    "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved, "error": m.error}});
+                    "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved+extra_saved, "error": m.error, "zoom":m.options.zoom, "heat":m.options.heat,"rules":m.options.rules() || m.options.monitor}});
                 drop(s);
                 r.json(200, &out)
             }
@@ -544,6 +656,7 @@ impl App {
                 p.iter().map(|(token, name)| json!({"token": token, "name": name})).collect::<Vec<_>>()}))),
             "/api/day-night" => self.answer(r, self.camera().and_then(|c| c.day_night(None)).map(|(modes, mode)| json!({"modes": modes, "mode": mode}))),
             "/api/discover" => r.json(200, &json!({"cameras": crate::scan::cameras()})),
+            "/api/pc/clips" => self.answer(r,self.link.pc_clips()),
             "/api/clips" => r.json(200, &self.clips()),
             "/api/clip" | "/api/download" => self.clip(q, r),
             "/api/cloud/days" => self.answer(r, self.cloud.days(q.get("camera").parse().unwrap_or(0)).map(|d| json!({"days": d}))),
@@ -554,7 +667,11 @@ impl App {
             },
             "/api/card/clips" => self.answer(r, self.card_clips(q.get("day"))),
             "/api/card/progress" => r.json(200, &json!({"percent": self.card.progress(q.get("name"))})),
-            "/api/thumb" => self.picture(r, &self.dir.join("recordings/thumbs").join(format!("{}.jpg", if clip_name(q.get("name")) { q.get("name") } else { "-" }))),
+            "/api/thumb" => {
+                let name=q.get("name");
+                let Some(path)=self.storage.find(name) else {return r.json(404,&json!({"error":"Missing recording."}))};
+                self.picture(r,&path.parent().unwrap().join("thumbs").join(format!("{name}.jpg")))
+            }
             "/api/position-picture" => match q.get("id").parse::<u32>() {
                 Ok(n) if n < 32 => {
                     let camera = self.view(&self.config()).0;
@@ -611,12 +728,13 @@ impl App {
         Ok(())
     }
 
-    fn found(&self) -> Vec<(String, u64)> {
+    fn found(&self) -> Vec<(String, u64, PathBuf)> {
         let busy = self.live.state().recording.clone();
-        fs::read_dir(self.dir.join("recordings")).into_iter().flatten().flatten().filter_map(|e| {
+        let mut seen=std::collections::HashSet::new();
+        self.storage.all().into_iter().flat_map(|p|fs::read_dir(p).into_iter().flatten().flatten()).filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let info = fs::symlink_metadata(e.path()).ok()?;
-            (clip_name(&name) && info.is_file() && busy.as_ref() != Some(&name)).then_some((name, info.len()))
+            (clip_name(&name) && info.is_file() && busy.as_ref() != Some(&name) && seen.insert(name.clone())).then_some((name, info.len(),e.path()))
         }).collect()
     }
     fn clips(&self) -> Value {
@@ -628,8 +746,12 @@ impl App {
         };
         let mut found = self.found();
         found.sort_by(|a, b| b.0.split_once('_').map(|p| p.1).cmp(&a.0.split_once('_').map(|p| p.1)));
-        json!({"clips": found.iter().map(|(n, size)| json!({"name": n, "size": size, "motion": n.starts_with("motion_"),
-            "camera": owner(parse_clip(n).unwrap_or("main"))})).collect::<Vec<_>>()})
+        json!({"clips": found.iter().map(|(n, size,path)| {
+            let sidecar=path.with_extension("json");
+            let meta:Value=fs::symlink_metadata(&sidecar).ok().filter(|f|f.is_file() && f.len()<4096).and_then(|_|fs::read(sidecar).ok()).and_then(|s|serde_json::from_slice(&s).ok()).unwrap_or_default();
+            json!({"name":n,"size":size,"motion":n.starts_with("motion_"), "protected":path.with_extension("keep").is_file(),
+                "tags":meta["tags"],"count":meta["count"],"seconds":meta["seconds"], "camera":owner(parse_clip(n).unwrap_or("main"))})
+        }).collect::<Vec<_>>()})
     }
     /// Recordings on the memory card of the camera in view.
     fn card_clips(&self, day: &str) -> Res<Value> {
@@ -650,7 +772,7 @@ impl App {
     }
     /// A copy among this device's recordings.
     fn keep(&self, path: &Path, name: &str) -> Res<Value> {
-        let folder = self.dir.join("recordings");
+        let folder = self.storage.writable()?;
         let failed = |_| other("The video could not be saved. Check the free space on this device.");
         fs::create_dir_all(&folder).map_err(failed)?;
         if !folder.join(name).exists() {
@@ -661,14 +783,22 @@ impl App {
     }
     fn clip(&self, q: &Request, r: &mut Reply) -> Io {
         let name = q.get("name");
-        let path = if crate::replay::Clip::parse(name).is_some() {
+        let remote=q.get("pc")=="1";
+        let path = if remote && clip_name(name) {PathBuf::new()}
+        else if remote {return r.json(400,&json!({"error":"Invalid recording name."}))}
+        else if crate::replay::Clip::parse(name).is_some() {
             match self.cloud.video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
         } else if crate::card::Clip::parse(name).is_some() {
             match self.card_video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
-        } else if self.found().iter().any(|f| f.0 == name) { self.dir.join("recordings").join(name) }
+        } else if let Some(path)=self.storage.find(name) { path }
         else { return r.json(404, &json!({"error": "Recording unavailable."})) };
-        let mut file = fs::File::open(path)?;
-        let size = file.metadata()?.len();
+        let mut file = if remote {None} else {Some(fs::File::open(path)?)};
+        let size = match &file {
+            Some(f)=>f.metadata()?.len(),
+            None=>match self.link.library(name,0,0,|_|Ok(())) {
+                Ok(n)=>n,Err(e)=>return r.json(e.status(),&json!({"error":e.text}))
+            }
+        };
         let (mut from, mut to, mut code) = (0, size.saturating_sub(1), 200);
         if let Some((a, b)) = q.header("range").strip_prefix("bytes=").and_then(|v| v.split_once('-')) {
             (from, to) = match (a.parse::<u64>(), b.parse::<u64>()) {
@@ -685,6 +815,9 @@ impl App {
         if code == 206 { headers.push(("Content-Range", &range)) }
         if q.path == "/api/download" { headers.push(("Content-Disposition", &attach)) }
         r.head(code, &headers)?;
+        let Some(mut file)=file.take() else {
+            return self.link.library(name,from,length,|data|r.write(data)).map(|_|()).map_err(|e|std::io::Error::other(e.text))
+        };
         file.seek(SeekFrom::Start(from))?;
         let (mut left, mut buf) = (length, vec![0; 1 << 17]);
         while left > 0 {
@@ -715,8 +848,8 @@ impl App {
                 if !q.body.starts_with(&[0xFF, 0xD8, 0xFF]) { return r.json(400, &json!({"error": "That picture cannot be used."})) }
                 if q.path == "/api/snapshot" { *self.snapshot.lock().unwrap() = q.body.clone(); return r.json(200, &json!({"ok": true})) }
                 let name = q.get("name");
-                if q.body.len() > 200_000 || !self.found().iter().any(|f| f.0 == name) { return r.json(400, &json!({"error": "That picture cannot be used."})) }
-                let folder = self.dir.join("recordings/thumbs");
+                let Some(path)=self.storage.find(name).filter(|_|q.body.len()<=200_000) else {return r.json(400,&json!({"error":"That picture cannot be used."}))};
+                let folder = path.parent().unwrap().join("thumbs");
                 fs::create_dir_all(&folder)?;
                 fs::write(folder.join(format!("{name}.jpg")), &q.body)?;
                 return r.json(200, &json!({"ok": true}));
@@ -767,16 +900,29 @@ impl App {
                 self.apply(&c);
                 Ok(done)
             }
+            "/api/local-volume" => {
+                let volume = volume_percent(&b["value"]).ok_or_else(|| bad("Choose a volume from 0 to 100."))?;
+                let mut c = self.config();
+                if c.get("local_volume").and_then(volume_percent) != Some(volume) {
+                    let mut new = c.clone();
+                    new.insert("local_volume".into(), json!(volume));
+                    self.save(&new)?;
+                    *c = new;
+                }
+                Ok(done)
+            }
             "/api/app" => {
                 let startup = self.startup.get().ok_or_else(|| bad("This is a setting of the Windows app."))?;
-                let mut new = self.config().clone();
+                let mut c = self.config();
+                let mut new = c.clone();
                 for k in ["keep_running", "start_with_windows", "pip_on_minimize"] {
                     let Some(on) = b[k].as_bool() else { continue };
                     if k == "start_with_windows" { startup(on)? }
                     new.insert(k.into(), json!(on));
                 }
                 self.save(&new)?;
-                *self.config() = new;
+                *c = new;
+                drop(c);
                 Ok(self.background())
             }
             "/api/reconnect" => {
@@ -885,8 +1031,76 @@ impl App {
                 } else { list.retain(|o| o["id"] != b["id"]) }
                 self.save(&new)?;
                 *c = new;
-                if in_view { self.apply(&c) }
+                if in_view { self.apply(&c) } else { self.watch_for(&c) }
                 self.cloud.forget_camera(b["id"].as_str().unwrap_or(""));
+                Ok(done)
+            }
+            "/api/sirens/save"=>{
+                let _lock=self.settings.lock().unwrap();
+                let id=sirens::save(&self.dir,b)?;
+                Ok(json!({"id":id}))
+            }
+            "/api/sirens/select"|"/api/sirens/delete"=>{
+                let _lock=self.settings.lock().unwrap();
+                let id=b["id"].as_str().ok_or_else(||bad("Select a sound."))?;
+                let mut c=self.config();
+                if path.ends_with("delete"){
+                    if c.get("siren_sounds").and_then(Value::as_object).is_some_and(|sounds|sounds.values().any(|v|v==id)){
+                        return Err(bad("Choose another siren on every camera using this recording first."))
+                    }
+                    sirens::remove(&self.dir,id)?;
+                }else{
+                    let key=self.view(&c).0;
+                    if b["camera"]!=key {return Err(bad("Camera changed. Choose the sound again."))}
+                    sirens::samples(&self.dir,id)?;
+                    let mut new=c.clone();
+                    new.entry("siren_sounds").or_insert(json!({}))[&key]=json!(id);
+                    self.save(&new)?;
+                    *c=new;
+                }
+                Ok(done)
+            }
+            #[cfg(windows)]
+            "/api/storage/browse" => crate::storage::browse(),
+            "/api/storage" => {
+                let folder=self.storage.prepare(b)?;
+                let mut c=self.config();
+                self.storage.select(folder,|paths|{
+                    let mut new=c.clone();
+                    new.insert("recording_paths".into(),paths);
+                    self.save(&new)?;
+                    *c=new;
+                    Ok(())
+                })?;
+                drop(c);
+                Ok(self.storage.describe())
+            }
+            "/api/protect" => {
+                let name=b["name"].as_str().unwrap_or("");
+                let _lock=crate::motion::FILES.lock().unwrap();
+                let flag=self.storage.find(name).ok_or_else(||bad("Recording unavailable."))?.with_extension("keep");
+                let protect=b["protected"].as_bool().ok_or_else(||bad("Select a protection setting."))?;
+                if protect && !flag.exists() {fs::File::create_new(flag).map(|_|())} else if !protect && flag.exists(){fs::remove_file(flag)} else {Ok(())}
+                    .map_err(|_|other("Could not update clip protection."))?;
+                Ok(done)
+            }
+            "/api/analytics" => {
+                let mut c=self.config();
+                let id=self.view(&c).0;
+                let mut new=c.clone();
+                if let Some(options)=b.get("options") {
+                    if b["id"]!=id {return Err(bad("Camera changed. Please try again."))}
+                    let o:crate::analytics::Options=serde_json::from_value(options.clone()).map_err(|_|bad("Check AI options."))?;
+                    if !o.valid() {return Err(bad("Check the tripwire and detection times."))}
+                    new.entry("analytics").or_insert(json!({}))[&id]=json!(o);
+                }
+                for (key,field) in [("notifications","notifications"),("sharing","share_clips"),("audio","local_audio")] {
+                    if let Some(on)=b[key].as_bool() { new.insert(field.into(),json!(on)); }
+                }
+                self.save(&new)?;
+                *c=new;
+                self.watch_for(&c);
+                if b["reset"]==true {self.motion.clear_heat();}
                 Ok(done)
             }
             "/api/motion" => {
@@ -926,7 +1140,7 @@ impl App {
                 if b["on"] == true {
                     let id = self.view(&self.config()).0;
                     let suffix = if id == "main" { String::new() } else { format!("_{id}") };
-                    let name = self.live.start_recording(&self.dir.join("recordings"), &suffix)?;
+                    let name = self.live.start_recording(&self.storage.writable()?, &suffix)?;
                     Ok(json!({"recording": true, "file": name}))
                 } else {
                     let name = self.live.stop_recording();
@@ -1030,7 +1244,10 @@ impl App {
             "start" => {
                 self.hush();
                 let mode = if q.header("x-camviewer-mode") == "alarm" { Mode::Alarm } else { Mode::Speak };
-                self.place().and_then(|(h, p)| self.speaker.start(&h, &p, mode)).map(|(token, codec)| json!({"token": token, "codec": codec}))
+                self.place().and_then(|(h, p)| {
+                    let sound=if mode==Mode::Alarm{self.alarm_samples()?}else{None};
+                    self.speaker.start(&h,&p,mode,sound)
+                }).map(|(token, codec)| json!({"token": token, "codec": codec}))
             }
             "send" => self.speaker.push(token, &q.body).map(|_| json!({"ok": true})),
             "stop" => { self.speaker.stop(token); Ok(json!({"ok": true})) }
@@ -1090,6 +1307,48 @@ mod tests {
         assert_eq!(ask(port, &format!("GET / HTTP/1.1\r\n{cookie}\r\n")).0, 200);
         let post = |path: &str, extra: &str, body: &str| ask(port, &format!("POST {path} HTTP/1.1\r\n{cookie}{extra}Content-Length: {}\r\n\r\n{body}", body.len()));
         assert_eq!(post("/api/motion", "Origin: http://127.0.0.1:1\r\n", "{}").0, 403);
+        let page = || ask(port, &format!("GET / HTTP/1.1\r\n{cookie}\r\n")).1;
+        assert!(page().contains("for=\"volume\">65%</output>"));
+        for n in [100, 32, 0] {
+            assert_eq!(post("/api/local-volume", "", &json!({"value":n}).to_string()).0, 200);
+            let html = page();
+            assert!(html.contains(&format!("for=\"volume\">{n}%</output>")));
+            assert!(html.contains(&format!("autocomplete=\"off\" value=\"{n}\"")));
+            let saved: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+            assert_eq!(saved["local_volume"], n);
+            assert!(saved.get("volume").is_none());
+        }
+        for value in [json!(-1), json!(101), json!(0.5), json!("75"), Value::Null, json!(false)] {
+            assert_eq!(post("/api/local-volume", "", &json!({"value":value}).to_string()).0, 400);
+        }
+        assert!(page().contains("for=\"volume\">0%</output>"));
+        let clip="rec_2026-01-01_10-00-00.mp4";
+        assert!(app.alarm_samples().unwrap().is_none());
+        assert_eq!(post("/api/sirens/select","",r#"{"camera":"other","id":"sweep"}"#).0,400);
+        assert_eq!(post("/api/sirens/select","",r#"{"camera":"main","id":"sweep"}"#).0,200);
+        assert_eq!(app.siren_library()["selected"],"sweep");
+        assert!(app.alarm_samples().unwrap().unwrap().len()>8000);
+        let id=sirens::save(&dir,&json!({"name":"Hello","pcm":b64(&[1;8000])})).unwrap();
+        let voice=json!({"camera":"main","id":id}).to_string();
+        assert_eq!(post("/api/sirens/select","",&voice).0,200);
+        assert_eq!(post("/api/sirens/delete","",&voice).0,400);
+        assert_eq!(post("/api/sirens/select","",r#"{"camera":"main","id":"camera"}"#).0,200);
+        assert_eq!(post("/api/sirens/delete","",&voice).0,200);
+        assert!(app.alarm_samples().unwrap().is_none());
+        assert!(link::Home::library(&*app,clip).is_err());
+        assert_eq!(post("/api/analytics","",r#"{"id":"wrong","options":{}}"#).0,400);
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","options":{"line":[0,0,0,0]}}"#).0,400);
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","sharing":true,"audio":true,"options":{"dwell":15,"vehicles":true}}"#).0,200);
+        assert!(app.motion.status.lock().unwrap().options.vehicles);
+        assert!(app.live.record_audio.load(Ordering::Relaxed));
+        assert_eq!(link::Home::library(&*app,clip).unwrap().0,10);
+        assert!(link::Home::library(&*app,"../config.json").is_err());
+        assert!(link::Home::library(&*app,"motion_2026-01-01_10-00-00.mp4").is_err());
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","sharing":false,"audio":false,"options":{}}"#).0,200);
+        assert!(link::Home::library(&*app,clip).is_err());
+        assert_eq!(post("/api/protect","",&json!({"name":clip,"protected":true}).to_string()).0,200);
+        assert_eq!(app.clips()["clips"][0]["protected"],true);
+        assert_eq!(post("/api/protect","",&json!({"name":clip,"protected":false}).to_string()).0,200);
         // People only brings motion clips with it, and stays remembered when those are turned off.
         for (ask, on, people) in [("{}", false, false), (r#"{"people":true}"#, true, true), (r#"{"on":false}"#, false, true), (r#"{"on":true}"#, true, true), (r#"{"people":false}"#, true, false), (r#"{"on":false}"#, false, false)] {
             assert_eq!(post("/api/motion", "", ask).0, 200);
@@ -1166,6 +1425,7 @@ mod tests {
         assert!(app.window_closed() && !app.window_closed());
         app.command("/api/cameras/select", &json!({"id": "main"})).unwrap();
         let c = app.config().clone();
+        assert_eq!(c["local_volume"], 0);
         assert_eq!((&c["name"], &c["password"]), (&json!("Door"), &json!("secret-x")));
         let id = c["others"][0]["id"].clone();
         app.command("/api/cameras/remove", &json!({"id": id})).unwrap();

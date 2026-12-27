@@ -26,8 +26,13 @@ const ANSWER: Duration = Duration::from_secs(10);
 pub trait Home: Send + Sync {
     fn allows(&self, host: &str, port: u16) -> bool;
     fn camera(&self) -> Value;
+    // Empty name requests the clip index. The host never accepts a path.
+    fn library(&self, name:&str)->Res<(u64,Box<dyn Recording+Send>)>;
+
 }
 
+pub trait Recording:std::io::Read+std::io::Seek {}
+impl<T:std::io::Read+std::io::Seek> Recording for T {}
 struct Code { secret: [u8; 10], made: Instant, tries: u8 }
 #[derive(Default)]
 struct State {
@@ -266,6 +271,31 @@ impl Link {
             return;
         }
         let refuse = |text: &str| json!({"error": text});
+        if let Some(name)=ask["library"].as_str() {
+            if !self.knows(&id) {return}
+            let Some(home)=self.home.get().cloned() else {return};
+            let name=name.to_owned();
+            let offset=ask["offset"].as_u64().unwrap_or(0);
+            let result=tokio::task::spawn_blocking(move ||home.library(&name)).await;
+            match result {
+                Ok(Ok((size,mut file))) if offset<=size => {
+                    if send(&mut to,&json!({"bytes":size})).await.is_err() { return }
+                    if file.seek(std::io::SeekFrom::Start(offset)).is_err() {return}
+                    let mut left=ask["length"].as_u64().unwrap_or(size).min(size-offset);
+                    let mut buf=vec![0u8;128*1024];
+                    while left>0 {
+                        let n=left.min(buf.len() as u64) as usize;
+                        if file.read_exact(&mut buf[..n]).is_err() ||
+                            !matches!(timeout(ANSWER,to.write_all(&buf[..n])).await,Ok(Ok(()))) {return}
+                        left-=n as u64;
+                    }
+                }
+                _ => {let _=send(&mut to,&json!({"error":"Recording unavailable. Enable Share PC recordings in the PC’s app settings."})).await;}
+            }
+            let _=to.finish();
+            let _=timeout(ANSWER,to.stopped()).await;
+            return
+        }
         let host = ask["host"].as_str().unwrap_or("").to_string();
         let port = ask["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
         let answer = if !self.knows(&id) { Err(refuse("This device is no longer paired with your home PC. Pair it again.")) }
@@ -371,6 +401,39 @@ impl Link {
             .ok_or_else(|| other("Your home PC cannot be reached. Check that it is on, online and has CamViewer open."))?;
         self.state().conn = Some(c.clone());
         Ok(c)
+    }
+    /// Use a separate stream on the paired connection. A range request can
+    /// be cancelled without interrupting the camera or holding a whole movie in memory.
+    pub fn library(self:&Arc<Self>,name:&str,offset:u64,length:u64,mut consume:impl FnMut(&[u8])->std::io::Result<()>) -> Res<u64> {
+        let id=self.home_id().ok_or_else(||bad("Pair with your home PC first."))?;
+        runtime().block_on(async {
+            let conn=self.home_line(id).await?;
+            let error=||other("PC recording unavailable. Check the PC and update CamViewer on both devices.");
+            let mut from=timeout(ANSWER,async {
+                let (mut to,from)=conn.open_bi().await.map_err(|_|error())?;
+                send(&mut to,&json!({"library":name,"offset":offset,"length":length})).await?;
+                let _=to.finish();
+                Ok::<_,Fail>(from)
+            }).await.map_err(|_|error())??;
+            let info=timeout(ANSWER,receive(&mut from)).await.map_err(|_|error())??;
+            if let Some(e)=info["error"].as_str(){return Err(other(e))}
+            let size=info["bytes"].as_u64().ok_or_else(error)?;
+            if name.is_empty() && size>32*1024*1024 {return Err(other("Recording list is too large."))}
+            let mut left=length.min(size.saturating_sub(offset));
+            let mut buf=vec![0u8;128*1024];
+            while left>0 {
+                let want=left.min(buf.len() as u64) as usize;
+                timeout(ANSWER,from.read_exact(&mut buf[..want])).await.ok().and_then(Result::ok).ok_or_else(error)?;
+                consume(&buf[..want]).map_err(|_|error())?;
+                left-=want as u64;
+            }
+            Ok(size)
+        })
+    }
+    pub fn pc_clips(self:&Arc<Self>)->Res<Value>{
+        let mut data=vec![];
+        self.library("",0,32*1024*1024,|d|{data.extend_from_slice(d);Ok(())})?;
+        serde_json::from_slice(&data).map_err(|_|other("Could not read PC recordings."))
     }
     async fn ask_home(self: &Arc<Self>, id: EndpointId, host: &str, port: u16) -> Res<(SendStream, RecvStream)> {
         let mut last = other("Your home PC did not answer.");
@@ -481,6 +544,10 @@ mod tests {
     impl Home for Test {
         fn allows(&self, host: &str, port: u16) -> bool { host == "localhost" && port == self.0 }
         fn camera(&self) -> Value { json!({"ip": "192.0.2.9"}) }
+        fn library(&self,name:&str)->Res<(u64,Box<dyn Recording+Send>)>{
+            let bytes=match name {""=>br#"{"clips":[]}"#.to_vec(),"test"=>vec![7;300000],_=>return Err(bad("not found"))};
+            Ok((bytes.len() as u64,Box::new(std::io::Cursor::new(bytes))))
+        }
     }
     #[test]
     fn codes() {
@@ -526,6 +593,11 @@ mod tests {
         // Reuse a live connection: with no address service in this test, the phone cannot look the PC up again.
         let fresh = runtime().block_on(async { phone.endpoint().await.unwrap().connect(at, PROTOCOL).await.unwrap() });
         phone.state().conn = Some(fresh);
+        assert_eq!(phone.pc_clips().unwrap(),json!({"clips":[]}));
+        let mut got=vec![];
+        assert_eq!(phone.library("test",160000,200000,|d| {got.extend_from_slice(d);Ok(())}).unwrap(),300000);
+        assert_eq!(got,vec![7;140000]);
+        assert!(phone.library("bad",0,8,|_|Ok(())).is_err());
         let mut s = line("localhost", port).unwrap();
         let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
         let (mut w, sent) = (s.try_clone().unwrap(), data.clone());

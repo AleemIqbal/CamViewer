@@ -66,23 +66,38 @@ pub struct Speaker { state: Mutex<(Option<String>, Vec<i16>)>,
     /// The siren that sounds by itself while a person is in view.
     pub guarding: AtomicBool }
 
+/// Intercom and custom alarms use the same paced 20 ms blocks. The camera
+/// default uses its own alarm command and never receives these samples.
+struct Repeat { samples: Vec<i16>, at:usize }
+impl Repeat {
+    fn new(samples:Vec<i16>)->Self {Self{samples,at:0}}
+    fn next(&mut self)->[i16;160]{
+        std::array::from_fn(|_|{
+            let sample=self.samples[self.at];
+            self.at=(self.at+1)%self.samples.len();
+            sample
+        })
+    }
+}
 impl Speaker {
-    pub fn start(self: &Arc<Self>, host: &str, password: &str, mode: Mode) -> Res<(String, &'static str)> {
+    pub fn start(self: &Arc<Self>, host: &str, password: &str, mode: Mode, sound:Option<Vec<i16>>) -> Res<(String, &'static str)> {
         let token = hex(&random::<16>());
         {
             let mut s = self.state.lock().unwrap();
             if s.0.is_some() { return Err(bad("Camera speaker is busy. Stop the other session first.")) }
             *s = (Some(token.clone()), vec![]);
         }
-        let talk = Talk::new(host, password, mode).inspect_err(|_| self.stop(&token))?;
+        let channel=if sound.is_some(){Mode::Speak}else{mode};
+        let talk = Talk::new(host, password, channel).inspect_err(|_| self.stop(&token))?;
         if self.state.lock().unwrap().0.as_ref() != Some(&token) { return Err(bad("Camera changed. Try again.")) }
-        let (codec, me, mine) = (talk.codec, self.clone(), token.clone());
-        std::thread::spawn(move || me.pump(talk, mine, mode));
+        let codec=if sound.is_some(){"Custom siren"}else{talk.codec};
+        let (me, mine) = (self.clone(), token.clone());
+        std::thread::spawn(move || me.pump(talk, mine, mode, sound.map(Repeat::new)));
         Ok((token, codec))
     }
-    fn pump(&self, mut talk: Talk, token: String, mode: Mode) {
+    fn pump(&self, mut talk: Talk, token: String, mode: Mode,mut sound:Option<Repeat>) {
         let end = Instant::now() + Duration::from_secs(if mode == Mode::Alarm { 30 } else { 55 });
-        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let mut deadline = Instant::now() + Duration::from_secs(if sound.is_some(){2}else{10});
         let mut tick = Instant::now();
         while Instant::now() < end.min(deadline) {
             let block: Vec<i16> = {
@@ -93,8 +108,12 @@ impl Speaker {
             };
             if !block.is_empty() {
                 deadline = Instant::now() + Duration::from_secs(2);
-                if talk.transmit(&block).is_err() { break }
             }
+            // Alarm blocks from the UI are heartbeats. Time the selected sound
+            // here so network jitter does not change its pitch or playback rate.
+            if let Some(s)=sound.as_mut() {
+                if talk.transmit(&s.next()).is_err(){break}
+            } else if !block.is_empty() && talk.transmit(&block).is_err() { break }
             tick = (tick + Duration::from_millis(20)).max(Instant::now());
             std::thread::sleep(tick.saturating_duration_since(Instant::now()));
         }
@@ -103,6 +122,9 @@ impl Speaker {
     pub fn busy(&self) -> bool { self.state.lock().unwrap().0.is_some() }
     /// Sound the siren for as long as `keep` says. Returns once the camera was told to stop.
     pub fn guard(&self, open: impl FnOnce() -> Res<Talk>, keep: impl Fn() -> bool) -> Res<()> {
+        self.guard_sound(open,keep,None)
+    }
+    pub fn guard_sound(&self, open: impl FnOnce() -> Res<Talk>, keep: impl Fn() -> bool,sound:Option<Vec<i16>>) -> Res<()> {
         let token = hex(&random::<16>());
         {
             let mut s = self.state.lock().unwrap();
@@ -111,9 +133,12 @@ impl Speaker {
         }
         self.guarding.store(true, Ordering::Relaxed);
         let result = open().and_then(|mut talk| {
+            let mut tone=sound.map(Repeat::new);
+            let mut tick=Instant::now();
             while keep() && self.state.lock().unwrap().0.as_ref() == Some(&token) {
-                talk.transmit(&[])?;
-                std::thread::sleep(Duration::from_millis(100));
+                if let Some(s)=tone.as_mut(){talk.transmit(&s.next())?}else{talk.transmit(&[])?}
+                tick=(tick+Duration::from_millis(if tone.is_some(){20}else{100})).max(Instant::now());
+                std::thread::sleep(tick.saturating_duration_since(Instant::now()));
             }
             Ok(())             // leaving turns the siren off
         });
@@ -139,6 +164,12 @@ impl Speaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_alarm_loops_across_packet_boundaries(){
+        let mut repeat=Repeat::new(vec![11,22,33]);
+        assert_eq!(repeat.next()[159],11);
+        assert_eq!(&repeat.next()[..3],&[22,33,11]);
+    }
     #[test]
     fn damaged_audio_is_silent() {
         let mut d = Decoder::new(&Audio::Aac { rate: 16000, channels: 1 });

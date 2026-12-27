@@ -7,6 +7,7 @@ const make = (tag, props={}, ...children) => {
 };
 const isCloud = name => /^cloud_/.test(name), isCard = name => /^card_/.test(name);
 const parts = name => {
+  name=name.replace(/^pc:/,"");
   if (isCard(name)) {
     const [,,start,from] = name.split("_"), at = new Date(+start+from*1000);
     return {day:iso(at),clock:[at.getHours(),at.getMinutes(),at.getSeconds()].map(n => String(n).padStart(2,"0")).join(":")};
@@ -52,16 +53,20 @@ function route() {
   if (page==="playback") {
     const wanted = clip ? decodeURIComponent(clip) : null;
     if (wanted!==chosen) { chosen = wanted; wanted ? play(wanted) : idle(); }
+    if(wanted?.startsWith("pc:")) {source="pc";if(!remote.length)loadPC()}
+    else if(wanted && !isCard(wanted) && !isCloud(wanted))source="device";
     if (wanted && isCloud(wanted)) source = "cloud";
     if (wanted && isCard(wanted)) source = "card";
   } else { chosen = null; idle(); }
+  if (page==="playback") api("/api/link").then(s=>$("#pcSource").hidden=!s.home).catch(()=>{});
   if (page==="playback" || page==="events") load(); else drawRecents();
 }
-const open = clip => { location.hash = "#playback/"+encodeURIComponent(clip.name); };
+const open = clip => { location.hash = "#playback/"+encodeURIComponent(clipKey(clip)); };
 window.addEventListener("hashchange",route);
 
 // ---------- clips ----------
 let asked = 0;
+document.addEventListener("recordings-changed",load);
 async function load() {
   const mine = ++asked;
   try {
@@ -69,6 +74,7 @@ async function load() {
     if (mine!==asked) return;
     failure = response.ok ? "" : data.error || "Recordings are unavailable.";
     clips = data.clips || [];
+    syncProtect();
   } catch {
     if (mine!==asked) return;
     failure = "Recordings are unavailable. Is CamViewer still running?";
@@ -77,6 +83,7 @@ async function load() {
 }
 function draw() { drawRecents(); drawPlayback(); drawEvents(); }
 function picture(clip) {
+  if(clip.remote)return make("span",{className:"note",textContent:"PC"});
   const address = "/api/thumb?name="+encodeURIComponent(clip.name), image = make("img",{alt:"",loading:"lazy",src:address});
   image.onerror = async () => { image.onerror = () => image.remove(); if (await makeThumb(clip.name,address)) image.src = address+"&new"; else image.remove(); };
   return image;
@@ -112,7 +119,8 @@ function card(clip) {
     b.classList.toggle("motion",!!clip.motion);
     b.append(make("small",{textContent:kind(clip)}));
   }
-  b.title = kind(clip)+" · "+clipTitle(clip)+(clip.camera ? " · "+clip.camera : "");
+  b.title = label(clip)+" · "+clipTitle(clip);
+  if(page==="events")b.append(make("small",{textContent:label(clip)}));
   b.setAttribute("aria-label",b.title);
   b.onclick = () => open(clip);
   return b;
@@ -136,7 +144,7 @@ function drawRecents() {
   const cards = clips.slice(0,12).map(card);
   if (failure) return box.replaceChildren(...message(failure,"Try again",load));
   if (motion.error) return box.replaceChildren(...message(motion.error));
-  if (!motion.on && !clips.some(c => c.motion)) return box.replaceChildren(...message("Save a clip on this device whenever something moves.","Turn on",
+  if (!motion.rules && !motion.on && !clips.some(c => c.motion)) return box.replaceChildren(...message("Save a clip on this device whenever something moves.","Turn on",
     () => saveMotion({on:true}).then(() => toast("Motion clips on"),e => toast(e.message))),...cards);
   box.replaceChildren(...(cards.length ? cards : message("No clips yet. The next movement will appear here.")));
 }
@@ -152,7 +160,108 @@ document.addEventListener("motion",() => {
 
 // ---------- playback page ----------
 let filter = "all", source = "device";
-for (const b of document.querySelectorAll("#clipSource button")) b.onclick = () => { source = b.value; drawPlayback(); };
+// One time axis per day. Keep the original timestamp and duration for seeking,
+// even when an event is narrower than the minimum visible tick.
+const timeline=$("#timeline"),timeDay=$("#timeDay"),timeZoom=$("#timeZoom");
+let timed=[],origin=0,span=86400,dayKey="",pendingSeek=null;
+const atSecond=name=>parts(name.replace(/^pc:/,"")).clock.split(":").reduce((n,v)=>60*n+Number(v),0);
+const hhmm=t=>[Math.floor(t/3600),Math.floor(t/60)%60].map(n=>String(n).padStart(2,"0")).join(":");
+const hasAI=c=>c.tags?.some(tag=>tag!=="Motion");
+const label=c=>[c.protected?"Protected":"",c.tags?.join(" · ") || c.kind || kind(c),c.camera,c.count?c.count+(c.count===1?" person":" people"):"",c.seconds?Math.round(c.seconds)+"s":""].filter(Boolean).join(" · ");
+const matches=(c,text)=>(label(c)+" "+clipTitle(c)).toLowerCase().includes(text.trim().toLowerCase());
+const tone=c=>c.protected?"protected":hasAI(c)?"detected":c.motion||c.kind==="Alarm"?"movement":"recorded";
+const clipKey=c=>(c.remote?"pc:":"")+c.name;
+function setTimeline(list){
+  timed=list;
+  timeline.hidden=!list.length;
+  if(!list.length)return;
+  const days=[...new Set(list.map(c=>parts(c.name).day))].sort().reverse();
+  const selected=list.find(c=>clipKey(c)===chosen);
+  const key=source+"|"+chosen;
+  const first=key!==dayKey;
+  dayKey=key;
+  const day=first && selected?parts(selected.name).day:days.includes(timeDay.value)?timeDay.value:days[0];
+  timeDay.replaceChildren(...days.map(d=>new Option(dayName(d),d)));
+  timeDay.value=day;
+  if(first)centerTime(selected || list.find(c=>parts(c.name).day===day));else paintTime();
+}
+function centerTime(c){
+  span=Number(timeZoom.value);
+  origin=c?atSecond(c.name)-span/2:0;
+  paintTime();
+}
+function paintTime(){
+  origin=Math.min(86400-span,Math.max(0,Math.floor(origin/60)*60));
+  $("#earlier").disabled=origin===0;$("#later").disabled=origin+span===86400;
+  const day=timed.filter(c=>parts(c.name).day===timeDay.value);
+  const lanes=new Map();
+  const axis=make("div",{className:"axis"},make("span",{textContent:"Time"}),make("div",{},...[0,1,2,3,4].map(i=>make("span",{textContent:hhmm(origin+i*span/4)}))));
+  const tracks=$("#timeTracks");
+  tracks.replaceChildren(axis);
+  for(const c of day){
+    const key=c.camera || (c.remote?"Home PC":current?.name) || "Camera";
+    if(!lanes.has(key)){
+      const line=make("div",{className:"lane"});
+      lanes.set(key,line);
+      tracks.append(make("div",{className:"cameraTrack"},make("small",{textContent:key,title:key}),line));
+    }
+    const start=atSecond(c.name),length=Number(c.seconds)||1;
+    if(start>=origin+span || start+length<=origin)continue;
+    const b=make("button",{className:tone(c),title:parts(c.name).clock+" · "+label(c)});
+    b.setAttribute("aria-label",b.title);
+    b.style.left=Math.min(99.35,Math.max(0,(start-origin)/span*100))+"%";
+    b.style.width=100*(Math.min(origin+span,start+length)-Math.max(start,origin))/span+"%";
+    if(clipKey(c)===chosen)b.setAttribute("aria-current","true");
+    const lane=lanes.get(key);
+    b.onclick=e=>{
+      const r=lane.getBoundingClientRect();
+      const wanted=origin+span*(e.clientX-r.left)/r.width-start;
+      const offset=e.detail && length*r.width/span>5 ? Math.min(length-.1,Math.max(0,wanted)):0;
+      if(chosen===clipKey(c) && player.readyState){player.currentTime=offset;player.play().catch(()=>{});return}
+      pendingSeek={name:clipKey(c),offset};open(c);
+    };
+    lane.append(b);
+    if(chosen===clipKey(c))lane.append(make("i",{id:"playMark"}));
+  }
+  cursor();
+}
+function cursor(){
+  const marker=$("#playMark");if(!marker || !chosen)return;
+  marker.style.left=(atSecond(chosen)+(player.currentTime||0)-origin)/span*100+"%";
+}
+timeZoom.onchange=()=>centerTime(timed.find(c=>clipKey(c)===chosen && parts(c.name).day===timeDay.value)||timed.find(c=>parts(c.name).day===timeDay.value));
+timeDay.onchange=timeZoom.onchange;
+$("#earlier").onclick=()=>{origin-=span;paintTime()};
+$("#later").onclick=()=>{origin+=span;paintTime()};
+$("#followTime").onclick=e=>{const b=e.currentTarget;b.setAttribute("aria-pressed",b.getAttribute("aria-pressed")!=="true")};
+let remote=[],pcError="",pcBusy=false;
+async function loadPC(){
+  if(pcBusy)return;
+  pcBusy=true;pcError="";drawPlayback();
+  try{remote=(await api("/api/pc/clips")).clips.map(c=>({...c,remote:true}))}
+  catch(e){remote=[];pcError=e.message}
+  finally{pcBusy=false;drawPlayback()}
+}
+api("/api/link").then(s=>$("#pcSource").hidden=!s.home).catch(()=>{});
+$("#refreshPc").onclick=loadPC;
+$("#searchClips").oninput=()=>drawPlayback();
+const protect=$("#protectClip");
+function syncProtect(){
+  const c=clips.find(c=>c.name===chosen);
+  protect.hidden=!c;
+  protect.textContent=c?.protected?"Unprotect":"Protect";
+  protect.setAttribute("aria-pressed",!!c?.protected);
+}
+protect.onclick=async()=>{
+  const c=clips.find(c=>c.name===chosen);
+  if(!c)return;
+  protect.disabled=true;
+  try{await api("/api/protect",{name:c.name,protected:!c.protected});c.protected=!c.protected;syncProtect();draw();toast(c.protected?"Protected from automatic cleanup":"Protection removed")}
+  catch(e){toast(e.message)}
+  finally{protect.disabled=false}
+};
+
+for (const b of document.querySelectorAll("#clipSource button")) b.onclick = () => { source = b.value; if(source==="pc" && !pcBusy)loadPC(); else drawPlayback(); };
 window.showCloud = () => { source = "cloud"; location.hash==="#playback" ? drawPlayback() : location.hash = "#playback"; };
 
 // Recordings on the memory card in the camera.
@@ -179,6 +288,7 @@ let drawnCard = null;
 function drawCard() {
   if (page!=="playback" || source!=="card") return;
   drawnCard = sd.clips;
+  setTimeline([]);
   const box = $("#clipList"), today = iso(new Date());
   $("#cardDay").value = sd.day;
   $("#cardDay").max = today;
@@ -189,11 +299,12 @@ function drawCard() {
   if (!sd.clips.length) return box.replaceChildren(make("p",{className:"note",textContent:"The memory card has no recordings from this day."}));
   const hour = $("#cardHour").value, groups = new Map();
   for (const c of sd.clips) { const h = parts(c.name).clock.slice(0,2); if (!hour || h===hour) groups.set(h,[...(groups.get(h) || []),c]); }
+  setTimeline([...groups.values()].flat());
   const row = clip => {
     const b = make("button",{className:"clipRow"},make("span",{},make("b",{textContent:parts(clip.name).clock}),
       make("small",{textContent:clock(clip.seconds)+" · "+clip.kind})));
-    b.dataset.name = clip.name;
-    if (clip.name===chosen) b.setAttribute("aria-current","true");
+    b.dataset.name = clipKey(clip);
+    if (clipKey(clip)===chosen) b.setAttribute("aria-current","true");
     b.onclick = () => open(clip);
     return b;
   };
@@ -254,6 +365,7 @@ async function openCloud(fresh) {
 function drawCloud() {
   if (page!=="playback" || source!=="cloud") return;
   drawnCloud = cloud.clips;
+  setTimeline([]);
   const box = $("#clipList"), some = $("#cloudDay").options.length>0;
   $("#cloudDay").hidden = $("#cloudHour").hidden = !some || cloud.sign;
   $("#cloudCamera").hidden = $("#cloudAgain").hidden = cloud.sign || !$("#cloudCamera").options.length;
@@ -262,13 +374,14 @@ function drawCloud() {
     cloud.sign ? make("button",{className:"btn",textContent:"Sign in to V380",onclick:() => window.setUpServer("v380",false)}) : make("button",{textContent:"Try again",onclick:() => openCloud()}));
   const hour = $("#cloudHour").value, list = cloud.clips.filter(c => !hour || parts(c.name).clock.startsWith(hour));
   if (!list.length) return box.replaceChildren(make("p",{className:"note",textContent:"V380 has no cloud videos for this camera."}));
+  setTimeline(list);
   const row = clip => {
     const small = make("img",{alt:"",loading:"lazy",src:"/api/cloud/thumb?name="+encodeURIComponent(clip.name)});
     small.onerror = () => small.remove();
     const b = make("button",{className:"clipRow"},make("span",{className:"clip"},small),make("span",{},make("b",{textContent:parts(clip.name).clock}),
       make("small",{textContent:[clip.seconds ? clock(clip.seconds) : "",clip.size ? megabytes(clip) : ""].filter(Boolean).join(" · ")})));
-    b.dataset.name = clip.name;
-    if (clip.name===chosen) b.setAttribute("aria-current","true");
+    b.dataset.name = clipKey(clip);
+    if (clipKey(clip)===chosen) b.setAttribute("aria-current","true");
     b.onclick = () => open(clip);
     return b;
   };
@@ -289,7 +402,9 @@ $("#clearDay").onclick = () => { $("#clipDay").value = ""; drawPlayback(); };
 function drawPlayback() {
   if (page!=="playback") return;
   for (const b of document.querySelectorAll("#clipSource button")) b.setAttribute("aria-pressed",b.value===source);
-  $("#clipFilter").hidden = $("#deviceDays").hidden = source!=="device";
+  const fromPC=source==="pc";
+  $("#refreshPc").hidden=!fromPC;
+  $("#searchClips").hidden=$("#clipFilter").hidden=$("#deviceDays").hidden=source!=="device" && !fromPC;
   $("#cardPick").hidden = source!=="card";
   $("#cloudPick").hidden = source!=="cloud";
   if (source!=="card") drawnCard = null;
@@ -299,16 +414,18 @@ function drawPlayback() {
   const day = $("#clipDay").value, box = $("#clipList"), stop = blocked();
   $("#clearDay").hidden = !day;
   for (const b of document.querySelectorAll("#clipFilter button")) b.setAttribute("aria-pressed",b.value===filter);
-  if (stop) return box.replaceChildren(...stop);
-  const list = clips.filter(c => (filter==="all" || c.motion===(filter==="motion")) && (!day || parts(c.name).day===day));
+  if(fromPC && (pcBusy || pcError)){setTimeline([]);return box.replaceChildren(make("p",{className:"note",textContent:pcBusy?"Loading PC recordings…":pcError}))}
+  if (stop && !fromPC) {setTimeline([]);return box.replaceChildren(...stop)}
+  const list = (fromPC?remote:clips).filter(c => matches(c,$("#searchClips").value) && (filter==="all" || c.motion===(filter==="motion")) && (!day || parts(c.name).day===day));
+  setTimeline(list);
   if (!list.length) return box.replaceChildren(make("p",{className:"note",
-    textContent:clips.length ? "Nothing matches these filters." : "No recordings yet. Press Record on the Live page to make one."}));
+    textContent:fromPC?"No matching recordings on this PC.":clips.length ? "Nothing matches these filters." : "No recordings yet. Press Record on the Live page to make one."}));
   const at = box.scrollTop;
   box.replaceChildren(...byDay(list,clip => {
     const b = make("button",{className:"clipRow"},make("span",{className:"clip"},picture(clip)),
-      make("span",{},make("b",{textContent:parts(clip.name).clock}),make("small",{textContent:[kind(clip),clip.camera,megabytes(clip)].filter(Boolean).join(" · ")})));
-    b.dataset.name = clip.name;
-    if (clip.name===chosen) b.setAttribute("aria-current","true");
+      make("span",{},make("b",{textContent:parts(clip.name).clock}),make("small",{textContent:[label(clip),megabytes(clip)].filter(Boolean).join(" · ")})));
+    b.dataset.name = clipKey(clip);
+    if (clipKey(clip)===chosen) b.setAttribute("aria-current","true");
     b.onclick = () => open(clip);
     return b;
   },"clipRows"));
@@ -327,14 +444,26 @@ document.addEventListener("motion",() => {
 });
 function drawEvents() {
   if (page!=="events") return;
-  const list = clips.filter(c => c.motion), stop = blocked();
+  const val=id=>$("#event"+id).value;
+  const list=clips.filter(c=>{
+    if(!c.motion || !matches(c,$("#searchEvents").value) || !matches(c,val("Kind")))return false;
+    const {day,clock}=parts(c.name);
+    return (!val("Day") || day===val("Day")) && (!val("From") || clock>=val("From")) &&
+      (!val("To") || clock.slice(0,5)<=val("To")) && (c.count||0)>=+val("People") && (c.seconds||0)>=+val("Length");
+  }),stop=blocked();
+  $("#searchCount").textContent=list.length+" matching event"+(list.length===1?"":"s");
   $("#eventList").replaceChildren(...(stop || (list.length ? byDay(list,card,"clipGrid") : [make("p",{className:"note",
-    textContent:motion.on ? motion.people ? "No clips yet. People in the picture will appear here." : "No clips yet. Movement in the picture will appear here." : "Turn on motion clips to record movement automatically."})])));
+    textContent:clips.some(c=>c.motion) ? "No matching events." : motion.rules ? "Waiting for an AI event." : motion.on ? motion.people ? "No clips yet. People in the picture will appear here." : "No clips yet. Movement in the picture will appear here." : "Turn on motion clips to record movement automatically."})])));
   const alerts = window.motionHistory;
   $("#tabAlerts").hidden = !alerts.length;
   $("#alertList").replaceChildren(...alerts.map(a => make("figure",{},make("img",{src:a.image,alt:"Motion preview"}),
     make("figcaption",{textContent:a.time+" · "+a.area+"% changed"}))));
 }
+$("#eventSearch").oninput=drawEvents;
+$("#resetEvents").onclick=()=>{
+  for(const input of document.querySelectorAll("#eventSearch input,#eventSearch select"))input.value=input.type==="number"?"0":"";
+  drawEvents();
+};
 function motionState(key) { return !!motion[key] && (key!=="people" || !!motion.on); }
 /** Rows that follow the saved setting wherever they are shown. */
 function motionRows(rows) {
@@ -382,9 +511,11 @@ function progress() {
   elapsed.textContent = clock(player.currentTime)+" / "+clock(player.duration);
 }
 function play(name) {
-  const query = "?name="+encodeURIComponent(name);
+  syncProtect();
+  const pc=name.startsWith("pc:");
+  const query = "?name="+encodeURIComponent(pc?name.slice(3):name)+(pc?"&pc=1":"");
   $("#playerBox").dataset.state = "open";
-  $("#playerTitle").textContent = /^(rec|motion|cloud|card)_/.test(name) ? clipTitle({name}) : "Recording";
+  $("#playerTitle").textContent = /^(pc:)?(rec|motion|cloud|card)_/.test(name) ? clipTitle({name}) : "Recording";
   $("#downloadClip").href = "/api/download"+query;
   elapsed.textContent = "";
   seek.value = 0;
@@ -422,11 +553,22 @@ $("#keepClip").onclick = async () => {
   try { await api(isCard(name) ? "/api/card/save" : "/api/cloud/save",{name}); toast("Saved to this device"); if (chosen===name) b.textContent = "Saved"; load(); }
   catch(e) { toast(e.message); if (chosen===name) b.disabled = false; }
 };
-player.onloadedmetadata = () => { seek.max = player.duration; seek.step = .01; seek.disabled = false; player.playbackRate = +$("#rate").value; progress(); };
-player.ontimeupdate = progress;
-player.onended = () => { const next = chosen && isCard(chosen) && cardNext(chosen); if (next) open(next); };
+player.onloadedmetadata = () => {
+  if(pendingSeek?.name===chosen)player.currentTime=Math.min(player.duration,pendingSeek.offset);
+  pendingSeek=null;
+  seek.max = player.duration; seek.step = .01; seek.disabled = false; player.playbackRate = +$("#rate").value; progress(); };
+player.ontimeupdate = ()=>{progress();cursor()};
+player.onended = () => {
+  if(!chosen)return;
+  if($("#followTime").getAttribute("aria-pressed")==="true"){
+    const list=timed.slice().sort((a,b)=>parts(a.name).day.localeCompare(parts(b.name).day)||atSecond(a.name)-atSecond(b.name));
+    const i=list.findIndex(c=>clipKey(c)===chosen);
+    if(i>=0 && list[i+1])return open(list[i+1]);
+  }
+  const next=isCard(chosen) && cardNext(chosen);if(next)open(next);
+};
 player.onplay = player.onpause = () => { button.textContent = player.paused ? "Play" : "Pause"; };
-player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = isCloud(chosen || "") || isCard(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
+player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = chosen?.startsWith("pc:")?"Cannot play this PC recording. Check PC Pair and sharing.":isCloud(chosen || "") || isCard(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
 button.onclick = () => player.paused ? player.play().catch(() => {}) : player.pause();
 player.onclick = button.onclick;
 $("#rate").onchange = () => { player.playbackRate = +$("#rate").value; };

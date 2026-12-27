@@ -8,6 +8,7 @@ let attempt = 0;
 async function connect() {
   // The grid has its own video. The page starts this one again when the user leaves the grid.
   if (document.body.dataset.page==="grid") { attempt++; return img.stop?.(); }
+  window.endReplay?.();
   const mine = ++attempt, control = new AbortController();
   img.stop?.();
   img.stop = () => control.abort();
@@ -22,22 +23,36 @@ async function connect() {
     await new Promise(done => source.addEventListener("sourceopen",done,{once:true}));
     const buffer = source.addSourceBuffer(type), reader = response.body.getReader();
     const settled = () => new Promise((done,fail) => {
-      buffer.addEventListener("updateend",done,{once:true});
-      buffer.addEventListener("error",() => fail(Error("Video error")),{once:true});
+      function finish(e){
+        buffer.removeEventListener("error",finish);
+        buffer.removeEventListener("updateend",finish);
+        if(e.type==="error") fail(Error("Video error"));else done();
+      }
+      buffer.addEventListener("updateend",finish);
+      buffer.addEventListener("error",finish);
     });
     while (mine===attempt) {
       const {value,done} = await reader.read();
       if (done) break;
-      const ready = settled();
-      buffer.appendBuffer(value);
-      await ready;
+      try {buffer.appendBuffer(value)}
+      catch(e){
+        if(e.name!=="QuotaExceededError" || !buffer.buffered.length)throw e;
+        const end=buffer.buffered.end(buffer.buffered.length-1);
+        const trim=(end+buffer.buffered.start(0))/2;
+        if(img.currentTime<trim+1)window.endReplay?.();
+        buffer.remove(0,trim);
+        await settled();
+        buffer.appendBuffer(value);
+      }
+      await settled();
       if (!buffer.buffered.length) continue;
       const end = buffer.buffered.end(buffer.buffered.length-1), behind = end-img.currentTime;
       // Stay close to now: jump when far behind, otherwise catch up gently.
-      if (behind>1.5 || behind<0) img.currentTime = Math.max(0,end-.15);
-      img.playbackRate = behind>.45 ? 1.08 : 1;
+      if (window.replaying && behind<.4) window.endReplay();
+      if (!window.replaying && (behind>1.5 || behind<0)) img.currentTime = Math.max(0,end-.15);
+      img.playbackRate = !window.replaying && behind>.45 ? 1.08 : 1;
       if (img.paused && !document.hidden) img.play().catch(() => {});
-      const old = img.currentTime-12;
+      const old = end-65;
       if (old>buffer.buffered.start(0)+10) { const cleared = settled(); buffer.remove(0,old); await cleared; }
     }
   } catch {}

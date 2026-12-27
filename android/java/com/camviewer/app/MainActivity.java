@@ -126,7 +126,9 @@ public class MainActivity extends Activity {
         web.setVisibility(on ? View.INVISIBLE : View.VISIBLE);
         cover.setVisibility(on ? View.VISIBLE : View.GONE);
         if (on) cover.bringToFront();
-        Engine.active(started && !on);
+        MonitorService.privateView=locks();
+        MonitorService.visible=started && !on;
+        Engine.active(MonitorService.visible || MonitorService.running());
         if (!on) go();
     }
     private void unlock() {
@@ -208,7 +210,20 @@ public class MainActivity extends Activity {
         web.evaluateJavascript("document.querySelectorAll('dialog[open]').forEach(d=>d.close());location.hash='#" + page + "'", null);
     }
     /** What the page may ask of the phone. Only this app's own page is ever loaded. */
+    private void background(boolean on) {
+        if (on && Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},3);
+            return;
+        }
+        Intent i=new Intent(this,MonitorService.class);
+        try {
+            if(on) startForegroundService(i); else stopService(i);
+            web.evaluateJavascript("window.monitorReply?.("+on+")",null);
+        } catch(RuntimeException e) { web.evaluateJavascript("window.monitorReply?.(false)",null); }
+    }
     private final class Phone {
+        @JavascriptInterface public boolean monitoring() {return MonitorService.running();}
+        @JavascriptInterface public void monitor(boolean on) {runOnUiThread(()->background(on));}
         @JavascriptInterface public boolean canPip() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE); }
         @JavascriptInterface public boolean autoPip() { return getPreferences(MODE_PRIVATE).getBoolean("auto_pip", false); }
         @JavascriptInterface public void setAutoPip(boolean on) {
@@ -256,6 +271,7 @@ public class MainActivity extends Activity {
         fullDone.onCustomViewHidden();
     }
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        if (code==3) { background(results.length>0 && results[0]==PackageManager.PERMISSION_GRANTED); return; }
         if (code != MICROPHONE || asking == null) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) asking.grant(asking.getResources()); else asking.deny();
         asking = null;
@@ -300,13 +316,16 @@ public class MainActivity extends Activity {
         super.onStart();
         started = true;
         web.onResume();
-        Engine.active(!locked);
+        MonitorService.visible=!locked;
+        Engine.active(!locked || MonitorService.running());
         ask = locked;
     }
     @Override protected void onStop() {
         started = false;
         web.onPause();
-        Engine.active(false);
+        MonitorService.privateView=locks();
+        MonitorService.visible=false;
+        Engine.active(MonitorService.running());
         // Asking for the phone's own PIN can cover the app: that is not leaving it.
         if (locks() && !checking) lock(true);
         super.onStop(); Widget.refresh(this); }

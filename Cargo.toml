@@ -1,6 +1,6 @@
 [package]
 name = "camviewer"
-version = "1.7.9"
+version = "1.8.15"
 edition = "2021"
 description = "Private viewer for V380 and ONVIF cameras"
 
@@ -22,6 +22,8 @@ md-5 = "0.10"
 qrcodegen = "1.8"
 roxmltree = "0.20"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+jpeg-encoder = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"
 sha2 = "0.10"

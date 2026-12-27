@@ -137,7 +137,7 @@ pub fn read(session: &Session, names: &[&str]) -> Res<Map<String, Value>> {
         for item in message["data"]["dplist_result"].as_array().into_iter().flatten() {
             let name = SETTINGS.iter().find(|s| item["dpid"].as_u64() == Some(s.1));
             if let (Some(s), Some(v), OK) = (name, item.get("value"), item["code"].as_i64().unwrap_or(OK)) {
-                out.insert(s.0.into(), v.clone());
+                out.insert(s.0.into(), if s.0 == "record_quality" { json!(quality(v)) } else { v.clone() });
             }
         }
     }
@@ -158,7 +158,32 @@ pub fn write(session: &Session, name: &str, value: &Value) -> Res<Map<String, Va
         read(session, &[name])?.remove(name).ok_or_else(|| other("This camera does not support that setting."))?
     } else { Value::Null };
     set(session, &[(prop, build(check, value, &now)?)])?;
+    // SD, HD and Full HD are distinct modes. Some firmware acknowledges a
+    // write before the card switches, or ignores a mode it cannot encode.
+    if name == "record_quality" {
+        for delay in [0, 250, 650] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let mut actual = read(session, &[name])?;
+            if actual.get(name).and_then(quality) == quality(value) {
+                actual.insert(name.into(), value.clone());
+                return Ok(actual)
+            }
+        }
+        return Err(other("The camera did not confirm the requested SD card quality. Check the card and supported resolutions."))
+    }
     read(session, &[name])
+}
+
+#[test]
+fn card_quality_values() {
+    assert_eq!(quality(&json!("2")),Some(2));
+    assert_eq!(quality(&json!(3)),Some(3));
+    assert_eq!(quality(&json!(0)),None);
+    let (_,_,check)=SETTINGS.iter().find(|s|s.0=="record_quality").unwrap();
+    assert_eq!(build(*check,&json!(2),&Value::Null).unwrap(),json!(2));
+}
+fn quality(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|v| (1..=3).contains(v))
 }
 
 fn set(session: &Session, values: &[(u64, Value)]) -> Res<()> {

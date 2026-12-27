@@ -934,9 +934,16 @@ mod tests {
             }
         }
         while let Ok(m) = forwarded(&mut c, &key) {
+            if let Received::Media(frame,sealed)=m {
+                if let Some(audio)=v380::open_media(frame,&key,sealed) {
+                    world.lock().unwrap().seen.push(json!({"audio":audio.kind,"size":audio.data.len()}));
+                }
+                continue
+            }
             let Received::Message(m) = m else { world.lock().unwrap().seen.push(json!("goodbye")); continue };
             world.lock().unwrap().seen.push(m.clone());
             match m["method_id"].as_u64() {
+                Some(0x30202) if m["params"]["down"].is_object()=>{}
                 Some(0x30202) => {
                     let mut out = c.try_clone().unwrap();
                     std::thread::spawn(move || {
@@ -1005,7 +1012,7 @@ mod tests {
                         let _ = say(&mut out, info(3));
                     });
                 }
-                Some(0x3030A) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"detect": [0, 0, 0, 0, 0, 0, 0, 1]}})); }
+                Some(0x3030A) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"stream":[0,0,0,2],"detect": [0, 0, 0, 0, 0, 0, 0, 1]}})); }
                 Some(0x30308) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}})); }
                 Some(0x30300) if m["params"]["dplist"] == json!([0x20100]) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"dplist_result": [{"dpid": 0x20100, "value": 5, "code": 1000}]}})); }
                 Some(0x30300) => { let _ = say(&mut c, json!({"id": m["id"], "result": {"code": 1000}, "data": {"dplist_result": [{"dpid": 0x70101, "value": 45, "code": 1000}]}})); }
@@ -1293,6 +1300,26 @@ mod tests {
         assert!(n.pictures > 60 && n.sound > 60);
     }
     /// The siren that sounds while a person is in view: on, repeated, and always switched off again.
+    #[test]
+    fn custom_siren_uses_talk_for_guard(){
+        let dir=folder();
+        let (port,world)=world();
+        let cloud=Cloud::load(&dir,Servers::pretend(port));
+        cloud.sign_in("me@example.org","right",false).unwrap();
+        cloud.use_camera("main");
+        cloud.choose(Some(DEVICE)).unwrap();
+        let speaker=crate::audio::Speaker::default();
+        let pcm=crate::sirens::samples(&dir,"yelp").unwrap();
+        let open=||v380::Talk::over("","",Session::over(cloud.line(LIVE)?)?,v380::Mode::Speak);
+        let start=std::cell::OnceCell::new();
+        speaker.guard_sound(open,||start.get_or_init(std::time::Instant::now).elapsed()<Duration::from_millis(500),pcm).unwrap();
+        std::thread::sleep(Duration::from_millis(180));
+        let w=world.lock().unwrap();
+        assert!(w.seen.iter().filter(|m|m["audio"]==4 && m["size"].as_u64().unwrap_or(0)>0).count()>=4);
+        assert!(!w.seen.iter().any(|m|m["method_id"]==0x30308),"Must not fire the hardware siren");
+        assert!(!speaker.busy());
+        let _=std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn guarding_siren() {
         let dir = folder();

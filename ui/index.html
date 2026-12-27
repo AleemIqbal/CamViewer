@@ -194,6 +194,29 @@ select{appearance:auto}
 .group+.group{margin-top:26px}
 .group h4{margin:0 0 6px;font:600 16px/1.3 var(--display)}
 .group>.note{margin:4px 0 10px}
+.locationBox,.voiceBox{display:grid;gap:10px;background:var(--bg);border:1px solid var(--line);padding:14px;border-radius:10px;min-width:0}
+.locationBox strong,.voiceBox strong{overflow-wrap:anywhere;font-weight:600}
+.locationBox .row,.voiceBox .row{flex-wrap:wrap}
+.locationBox input,.locationBox select,.voiceBox input{min-width:0;width:100%;padding:10px;border:1px solid var(--line-strong);border-radius:7px;background:var(--panel)}
+.locationBox .spaceLow,.voiceBox .spaceLow{color:var(--red)}
+.soundList{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));margin:12px 0 20px}
+.soundTile{display:flex;align-items:center;gap:4px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:5px}
+.soundTile:has([aria-pressed=true]){background:#2e261c;border-color:var(--active)}
+.soundTile button{background:none;border:0;min-height:44px;padding:7px 9px}
+.soundTile .pickSound{flex:1;min-width:0;justify-content:flex-start;text-align:left;gap:10px}
+.soundTile .pickSound span{display:grid;gap:2px;overflow-wrap:anywhere}
+.pickSound small{font-size:12px;font-weight:400}
+.pickSound:before{content:"";width:14px;height:14px;border:1px solid var(--line-strong);border-radius:50%;flex:none}
+.pickSound[aria-pressed=true]{color:var(--active)}
+.pickSound[aria-pressed=true]:before{border:4px solid var(--active);width:8px;height:8px}
+.soundTile .audition{color:var(--active);width:42px;flex:none}
+.soundTile .audition svg{width:24px;height:24px}
+.soundTile .forgetSound{color:var(--muted)}
+.voiceBox canvas{width:100%;height:44px;display:block}
+.voiceBox output{font-variant-numeric:tabular-nums;color:var(--muted)}
+.voiceBox .draft,.locationBox .draft{display:grid;gap:10px;overflow-wrap:anywhere;min-width:0}
+.voiceBox .hot{color:var(--red);border-color:var(--red)}
+.sirenCaption{font-size:13px;color:var(--muted);overflow-wrap:anywhere;margin-bottom:8px}
 .editor{display:grid;gap:12px;margin:4px 0 10px;padding:14px;border-radius:10px;background:var(--bg)}
 .times{display:flex;flex-wrap:wrap;align-items:end;gap:12px}
 #hub label{display:grid;gap:5px;font-size:13px;font-weight:600}
@@ -528,6 +551,67 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
   body:not(.pip) #viewer .video,.screen{max-height:72dvh}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+/* Keep the tile placeholder until a complete image is decoded. */
+img:not(.loaded){visibility:hidden}
+#aiPane h3,.analyticsTitle{font-size:12px;letter-spacing:.08em;color:var(--active);text-transform:uppercase;margin:18px 0 6px}
+#aiPane h3:first-child{margin-top:0}
+#aiPane .setRow{gap:8px}
+#aiPane input[type=number]{width:76px}
+#aiPane .note{line-height:1.4;margin:8px 0}
+#wireEditor{display:block;touch-action:none;width:100%;margin:6px 0;border-radius:8px;cursor:crosshair;background:#080c10;border:1px solid var(--line)}
+#thermal{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;object-fit:contain}
+.following #thermal{transition:transform .4s ease-out}
+#rewindBar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--raised);font-variant-numeric:tabular-nums;color:var(--active)}
+#rewindBar input{flex:1;min-width:40px}
+#rewindBar button{min-height:32px}
+.pip #rewindBar{display:none}
+#rewind[aria-pressed=true]{color:var(--active)}
+#sideTabs{grid-auto-columns:1fr 1.12fr .85fr .65fr}
+#aiPane .seg button{padding:0 6px}
+#gridPage>.row{flex-wrap:wrap}
+#gridTiles.custom{align-content:start;grid-auto-rows:var(--unit);grid-template-columns:repeat(var(--columns),minmax(0,1fr));gap:8px}
+#gridTiles.custom .gridTile{aspect-ratio:auto;min-height:0;height:100%}
+#gridTiles.editing .gridTile{cursor:grab;touch-action:none;outline:1px dashed var(--active);outline-offset:-2px}
+.gridTile .sizeGrip{display:none}
+#gridTiles.editing .sizeGrip{display:grid;place-items:center;position:absolute;bottom:0;right:0;width:38px;height:38px;cursor:nwse-resize;font-size:22px;background:var(--raised);border-radius:12px 0 0;color:var(--active)}
+#gridTiles.editing .tileText{padding-right:40px}
+#gridTiles .gridTile.dragging{opacity:.5;cursor:grabbing}
+#gridTiles .gridTile.destination{outline:3px solid var(--active)}
+#gridPage.editing #gridNote{display:block;grid-row:2}
+#gridPage.editing #gridTiles{grid-row:3}
+#eventSearch,.timeHead,#timeKey{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#eventSearch label{display:flex;align-items:center;gap:5px;color:var(--muted)}
+#eventSearch input,#eventSearch select{width:auto;max-width:100%}
+#eventSearch input[type=number]{width:68px}
+#eventSearch input[type=search]{flex:1;min-width:160px}
+#searchCount{margin:10px 0 18px}
+#clipSource button{padding:0 6px;font-size:12px}
+.libraryHead{gap:8px;max-height:65%;overflow:auto}
+#timeline{padding:10px 14px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+#timeTracks{max-height:128px;overflow:auto;margin:10px 0 6px}
+.timeHead :is(button,select){width:auto;min-height:30px;padding:0 8px;font-size:12px}
+.timeHead button:enabled[aria-pressed=true],#protectClip[aria-pressed=true]{color:var(--active);border-color:currentColor}
+.axis,.cameraTrack{display:grid;grid-template-columns:minmax(48px,17%) minmax(0,1fr);gap:8px;align-items:center;margin-bottom:4px}
+.axis span,.cameraTrack small,#timeKey span{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.axis div{display:flex;justify-content:space-between}
+.lane{position:relative;background:repeating-linear-gradient(90deg,var(--raised) 0,var(--raised) calc(25% - 1px),var(--line) calc(25% - 1px),var(--line) 25%);height:28px;overflow:hidden;border-radius:5px}
+.lane button{position:absolute;top:4px;height:20px;min-height:0;min-width:5px;padding:0;border:0;border-radius:3px;background:var(--tone);opacity:.88}
+.lane button:hover:enabled,.lane button[aria-current=true]{outline:2px solid white;outline-offset:-1px;z-index:1;background:var(--tone);opacity:1}
+#playMark{position:absolute;z-index:2;inset-block:0;width:2px;background:white;pointer-events:none}
+#timeKey{gap:14px}
+#timeKey span:before{content:"";display:inline-block;width:7px;height:7px;border-radius:2px;background:var(--tone);margin-right:5px}
+#timeKey span:nth-child(1),.lane .recorded{--tone:#6bacf5}
+#timeKey span:nth-child(2),.lane .movement{--tone:#ad93ed}
+#timeKey span:nth-child(3),.lane .detected{--tone:#45cea0}
+#timeKey span:nth-child(4),.lane .protected{--tone:#edaf53}
+.playerBar .row{flex-wrap:wrap}
+@media(max-width:1080px){.libraryHead{max-height:none}.playerPanel{overflow:visible}}
+@media(max-width:540px){#timeline{padding:8px}.timeHead{gap:4px}#timeKey{gap:8px}.timeHead :is(button,select){padding:0 5px}#gridPage>.row{gap:5px}}
+#eventList .clip small{position:absolute;left:6px;top:6px;right:6px;padding:3px 6px;color:white;text-align:left;background:#0b0e0dcc;border-radius:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#timeTracks button{min-width:7px}
+@media(max-width:1080px){#playerBox[data-state=empty]:has(#timeline:not([hidden])){display:flex}#playerBox[data-state=empty] .screen{display:none}}
+@media(max-width:370px){.toolbar button{font-size:10px}#timeKey{gap:5px}#timeKey span{font-size:10px}.timeHead button{min-width:26px}}
+@media(min-width:1081px){#sideTabs{position:sticky;top:0;background:var(--panel);z-index:3}}
 </style>
 </head>
 <body>
@@ -589,15 +673,18 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 <div class="panel" id="viewer" data-tone="">
 <div class="video" id="video">
 <video id="img" muted playsinline autoplay aria-label="Live video"></video>
+<canvas id="thermal" width="640" height="360" hidden></canvas>
 <svg id="people" aria-hidden="true" preserveAspectRatio="xMidYMid meet" hidden></svg>
 <div class="msg" id="msg">
 <svg class="eye" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="20"/><circle cx="24" cy="24" r="10"/><circle cx="24" cy="24" r="3"/><path class="sweep" d="M24 4a20 20 0 0 1 20 20"/></svg>
 <strong id="headline">Connecting to camera</strong><p id="detail">Waiting for the video stream…</p>
 <div class="again"><button class="btn" id="reconnect">Reconnect</button><button class="btn ghost" id="setup">Connection settings</button></div>
 </div><button id="zoomReset" title="Back to the full picture" hidden><span id="zoomLevel"></span><svg aria-hidden="true"><use href="#i-close"/></svg></button><button id="pipBack"><svg aria-hidden="true"><use href="#i-full"/></svg>Full app</button><span id="monitor" hidden></span><span id="sirenLeft" hidden><svg aria-hidden="true"><use href="#i-alarm"/></svg><b></b></span><button id="sirenAuto" hidden><svg aria-hidden="true"><use href="#i-alarm"/></svg><span>Siren on: person in view</span><b>Stop</b></button><span class="rec">Recording</span></div>
+<div id="rewindBar" hidden><span id="behind">Replay</span><input id="scrubLive" type="range" min="0" max="60" step="0.1" aria-label="Seconds behind live"><button id="goLive">Go live</button></div>
 <div class="toolbar" role="group" aria-label="Live video controls">
 <button id="snapBtn"><svg aria-hidden="true"><use href="#i-snap"/></svg>Snapshot</button>
 <button id="recBtn"><span class="record"></span><span id="recText">Record</span></button>
+<button id="rewind" title="Instant replay" aria-label="Instant replay"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6M12 8v5l3 2"/></svg>Replay</button>
 <button id="ptzLink" aria-expanded="false" aria-controls="controls" aria-label="Camera controls"><svg aria-hidden="true"><use href="#i-pan"/></svg>Controls</button>
 <span class="spacer"></span><span id="stats" hidden><svg aria-hidden="true" viewBox="0 0 40 18"><path id="fpsGraph"/></svg><b id="fpsValue"></b><small>FPS</small><span id="fpsRoute"></span></span>
 <button id="focusView" aria-pressed="false" title="Hide or show camera controls"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>Focus</button>
@@ -618,7 +705,7 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 <button id="speak" aria-pressed="false"><svg aria-hidden="true"><use href="#i-mic"/></svg><span><b>Speak</b><small>To camera</small></span></button>
 <button id="alarm" aria-pressed="false"><svg aria-hidden="true"><use href="#i-alarm"/></svg><span><b>Siren</b><small>30 seconds</small></span></button>
 
-<label class="volume"><span>Local volume</span><output id="volumeValue" for="volume">65%</output><input id="volume" aria-label="Local volume" type="range" min="0" max="100" value="65"></label>
+<label class="volume"><span>Local volume</span><output id="volumeValue" for="volume">{{local_volume}}%</output><input id="volume" aria-label="Local volume" type="range" min="0" max="100" autocomplete="off" value="{{local_volume}}"></label>
 </div>
 <div id="audioTools" hidden>
 <button id="checkAudio" title="Find a speaker channel without playing sound">Check speaker</button>
@@ -652,7 +739,9 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 <button role="tab" id="tabCamera" aria-controls="cameraPane" aria-selected="true">Camera</button>
 <button role="tab" id="tabPositions" aria-controls="presetCard" aria-selected="false" tabindex="-1">Positions</button>
 <button role="tab" id="tabView" aria-controls="viewPane" aria-selected="false" tabindex="-1">View</button>
+<button role="tab" id="tabAI" aria-controls="aiPane" aria-selected="false" tabindex="-1">AI</button>
 </div>
+<div class="card" id="aiPane" role="tabpanel" aria-labelledby="tabAI" hidden><p class="note">Reading AI options…</p></div>
 <div class="card" id="cameraPane" role="tabpanel" aria-labelledby="tabCamera"><div id="quick"></div></div>
 <div class="card" id="presetCard" role="tabpanel" aria-labelledby="tabPositions" hidden>
 <div id="slots" hidden></div>
@@ -670,25 +759,33 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 </div>
 </aside>
 <main class="page" id="gridPage" aria-labelledby="gridTitle" hidden>
-<div class="row"><h2 id="gridTitle">All cameras</h2><span class="spacer"></span><select id="gridLayout" aria-label="Grid columns"><option value="auto">Auto</option><option value="1">1 column</option><option value="2">2 columns</option><option value="3">3 columns</option><option value="4">4 columns</option></select><button id="gridAdd">Add camera</button></div>
+<div class="row"><h2 id="gridTitle">All cameras</h2><span class="spacer"></span><select id="gridLayout" aria-label="Grid columns"><option value="auto">Auto</option><option value="1">1 column</option><option value="2">2 columns</option><option value="3">3 columns</option><option value="4">4 columns</option></select><button id="editGrid" aria-pressed="false">Edit layout</button><button id="resetGrid" hidden>Reset</button><button id="gridAdd">Add camera</button></div>
 <div id="gridTiles"></div><p class="note" id="gridNote" role="status"></p>
 </main>
 <main class="page" id="playbackPage" aria-labelledby="playbackTitle" hidden>
 <section class="panel playerPanel" id="playerBox" data-state="empty">
 <div class="screen"><video id="player" playsinline preload="auto"></video><p class="note">Choose a recording to play it here.</p></div>
+<section id="timeline" aria-label="Recording timeline" hidden>
+<div class="timeHead"><select id="timeDay" aria-label="Timeline date"></select>
+<select id="timeZoom" aria-label="Timeline range"><option value="86400">24 hours</option><option value="21600">6 hours</option><option value="3600">1 hour</option><option value="900">15 min</option></select>
+<button id="earlier" aria-label="Earlier">‹</button><button id="later" aria-label="Later">›</button>
+<span class="spacer"></span><button id="followTime" title="Skip gaps between recordings" aria-pressed="false">Auto-next</button></div>
+<div id="timeTracks"></div><div id="timeKey"><span>Recording</span><span>Motion</span><span>AI event</span><span>Protected</span></div>
+</section>
 <div class="playerBar">
 <input aria-label="Seek" type="range" id="seek" min="0" value="0" disabled>
 <div class="row"><button id="pause">Play</button><span id="elapsed" role="status"></span><b id="playerTitle"></b><span class="spacer"></span>
 <select id="rate" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
-<button id="keepClip" hidden>Save to this device</button>
+<button id="protectClip" hidden>Protect</button><button id="keepClip" hidden>Save to this device</button>
 <a class="quiet" id="downloadClip" download>Download</a></div>
 </div>
 </section>
 <section class="panel library">
 <div class="libraryHead"><h2 id="playbackTitle">Playback</h2>
-<div class="seg" id="clipSource" role="group" aria-label="Recordings from"><button value="device">This device</button><button value="card">SD card</button><button value="cloud">V380 cloud</button></div>
+<div class="seg" id="clipSource" role="group" aria-label="Recordings from"><button value="device">Device</button><button id="pcSource" value="pc" hidden>Home PC</button><button value="card">SD card</button><button value="cloud">V380 cloud</button></div>
 <div class="seg" id="clipFilter" role="group" aria-label="Show"><button value="all">All</button><button value="rec">Recorded</button><button value="motion">Motion</button></div>
-<div class="row" id="deviceDays"><input type="date" id="clipDay" aria-label="Day"><button id="clearDay" hidden>Any day</button></div>
+<div class="row" id="deviceDays"><button id="refreshPc" hidden>Refresh</button><input type="date" id="clipDay" aria-label="Day"><button id="clearDay" hidden>Any day</button></div>
+<input type="search" placeholder="Search camera or event" aria-label="Search recordings" id="searchClips">
 <div id="cardPick" hidden><div class="row"><button id="cardBefore" aria-label="Day before">‹</button><input type="date" id="cardDay" aria-label="Day"><button id="cardAfter" aria-label="Day after">›</button></div><div class="row"><select id="cardHour" aria-label="Time"></select><button id="cardAgain">Refresh</button></div></div>
 <div id="cloudPick" hidden><select id="cloudCamera" aria-label="V380 camera"></select><div class="row"><select id="cloudDay" aria-label="Day"></select><select id="cloudHour" aria-label="Time"></select><button id="cloudAgain">Refresh</button></div></div></div>
 <div id="clipList"></div>
@@ -697,6 +794,13 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 <main class="page" id="eventsPage" aria-labelledby="eventsTitle" hidden>
 <section class="panel eventsPanel">
 <div class="eventsHead"><div><h2 id="eventsTitle">Events</h2><p class="note" id="eventsState" role="status"></p></div><div id="eventsSwitch"></div></div>
+<div id="eventSearch"><input type="search" placeholder="Camera or event" aria-label="Search events" id="searchEvents">
+<select id="eventKind" aria-label="Event type"><option value="">All events</option><option>Person</option><option>Vehicle</option><option>Animal</option><option>Tripwire</option><option>Loitering</option><option>Left object</option><option>Protected</option></select>
+<input type="date" id="eventDay" aria-label="Event date">
+<label>From <input type="time" id="eventFrom"></label><label>To <input type="time" id="eventTo"></label>
+<label>People ≥ <input type="number" min="0" max="99" id="eventPeople" value="0"></label>
+<label>Seconds ≥ <input type="number" min="0" id="eventLength" value="0"></label>
+<button id="resetEvents">Clear</button></div><p class="note" id="searchCount"></p>
 <div id="eventList"></div>
 <div id="tabAlerts" hidden><h3>Alerts seen by this tab</h3><p class="note">They clear when you reload.</p><div id="alertList"></div></div>
 </section>
@@ -754,10 +858,12 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 <div role="status" class="toast" id="toast"></div>
 
 <script>
+document.addEventListener("load",e=>{ if (e.target instanceof HTMLImageElement && e.target.naturalWidth) e.target.classList.add("loaded"); },true);
+document.addEventListener("error",e=>{ if (e.target instanceof HTMLImageElement) e.target.classList.remove("loaded"); },true);
 const $ = (s) => document.querySelector(s);
-const api = async (path, body) => {
+const api = async (path, body, keepalive = false) => {
   const r = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    method: "POST", keepalive, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || ("Error " + r.status));
   return j;
@@ -1091,10 +1197,12 @@ $("#autoBtn").onclick = async () => {
 <script src="/live.js"></script>
 <script src="/viewer.js"></script>
 <script src="/pages.js"></script>
+<script src="/preferences.js"></script>
 <script src="/camera.js"></script>
 <script src="/intercom.js"></script>
 <script src="/link.js"></script>
 <script src="/grid.js"></script>
+<script src="/analytics.js"></script>
 </body>
 </html>
 

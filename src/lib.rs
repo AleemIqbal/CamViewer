@@ -1,3 +1,5 @@
+pub mod alerts;
+pub mod analytics;
 pub mod app;
 pub mod audio;
 pub mod card;
@@ -15,6 +17,8 @@ pub mod replay;
 pub mod rtsp;
 pub mod scan;
 pub mod settings;
+mod sirens;
+pub mod storage;
 #[cfg(windows)]
 pub mod startup;
 pub mod util;

@@ -24,6 +24,8 @@ v380.json.*
 
 # Camera media and local diagnostics
 recordings/
+sirens/
+CamViewer Recordings/
 cloud-videos/
 card-videos/
 positions/

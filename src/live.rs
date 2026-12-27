@@ -13,7 +13,11 @@ use std::time::{Duration, Instant};
 pub const HISTORY: Duration = Duration::from_millis(2500);
 
 /// One picture in MP4 form: each NAL unit follows its length.
-pub struct Frame { pub seq: u64, pub data: Vec<u8>, pub time: u64, pub duration: u32, pub key: bool, pub at: Instant }
+pub enum AudioPacket {
+    Aac{data:Vec<u8>,rate:u32,channels:u8},
+    Pcm(Vec<u8>),
+}
+pub struct Frame { pub sound:Vec<AudioPacket>, pub seq: u64, pub data: Vec<u8>, pub time: u64, pub duration: u32, pub key: bool, pub at: Instant }
 
 pub struct State {
     pub params: Option<Arc<Params>>,
@@ -34,6 +38,7 @@ pub struct Live { state: Mutex<State>, news: Condvar, target: Mutex<(Option<Url>
     /// Set for the extra cameras of the grid: each keeps to its own camera and way.
     only: Option<Source>, closed: AtomicBool,
     /// The picture comes over V380's own service at home, because the camera's RTSP is off.
+    pub record_audio: AtomicBool,
     local: AtomicBool }
 
 pub enum Source {
@@ -53,7 +58,7 @@ impl Live {
         let live = Arc::new(Live {
             state: Mutex::new(State { params: None, recent: VecDeque::new(), epoch: 0, status: "Not configured".into(), fps: 0., seq: 0,
                 writer: None, recording: None, record_error: String::new(), audio: None, audio_name: String::new(), listeners: vec![] }),
-            news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, closed: AtomicBool::new(false), local: AtomicBool::new(false) });
+            news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, record_audio:AtomicBool::new(false), closed: AtomicBool::new(false), local: AtomicBool::new(false) });
         let me = live.clone();
         std::thread::spawn(move || me.run());
         live
@@ -127,7 +132,7 @@ impl Live {
             self.say("Connecting...");
             let (account, idle) = (cloud::any(), crate::v380::Steer::default());
             let steer = account.as_ref().map_or(&idle, |c| &c.steer);
-            let mut feed = Feed { live: &self, stop: stop.clone(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
+            let mut feed = Feed { pending:vec![], live: &self, stop: stop.clone(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match if let Some(only) = &self.only { play_only(&self, only, &stop, &mut feed) } else if let Some(c) = cloud::forced() { self.through_v380(&c, &url, &stop, &mut feed) } else { self.direct(&url, &stop, &mut feed, steer) } {
                 Err(e) if self.only.is_none() && e.kind == Kind::Unavailable && cloud::forced().is_none() && !stop.load(Ordering::Relaxed) => match cloud::ready() {
                     Some(c) => self.through_v380(&c, &url, &stop, &mut feed),
@@ -218,7 +223,7 @@ impl Live {
         let failed = |_| bad("Could not create a recording on this device.");
         let mut writer = Writer::new(folder, &name, (*params).clone()).map_err(failed)?;
         let from = s.recent.iter().rposition(|f| f.key).unwrap_or(0);
-        for f in s.recent.iter().skip(from) { writer.add(&f.data, f.duration, f.key).map_err(failed)? }
+        for f in s.recent.iter().skip(from) { writer.frame(f).map_err(failed)? }
         s.writer = Some(writer);
         s.record_error.clear();
         s.recording = Some(format!("{name}.mp4"));
@@ -227,11 +232,15 @@ impl Live {
     pub fn stop_recording(&self) -> Option<String> {
         let mut s = self.state();
         s.recording = None;
-        let path: PathBuf = s.writer.take()?.finish().map_err(|e| s.record_error = format!("The recording could not be saved: {e}")).ok()?;
+        let writer=s.writer.take()?;
+        let seconds=writer.seconds();
+        let path: PathBuf = writer.finish().map_err(|e| s.record_error = format!("The recording could not be saved: {e}")).ok()?;
+        let _=std::fs::write(path.with_extension("json"),serde_json::json!({"seconds":seconds}).to_string());
         Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
     /// Camera microphone as 8 kHz mono samples.
+    pub fn has_audio(&self)->Option<bool> { self.state().audio.as_ref().map(Option::is_some) }
     pub fn listen(&self) -> Res<Receiver<Vec<u8>>> {
         let mut s = self.state();
         match &s.audio {
@@ -264,7 +273,7 @@ pub fn clip_name(kind: &str, suffix: &str) -> String {
 
 /// Turns what the camera sends into evenly described frames.
 struct Feed<'a> {
-    live: &'a Live, stop: Arc<AtomicBool>, held: Option<(Vec<u8>, bool)>, last: u32, duration: u32, clock: u64,
+    pending:Vec<AudioPacket>, live: &'a Live, stop: Arc<AtomicBool>, held: Option<(Vec<u8>, bool)>, last: u32, duration: u32, clock: u64,
     count: u32, since: Instant, decoder: Option<crate::audio::Decoder>,
 }
 impl Sink for Feed<'_> {
@@ -289,10 +298,11 @@ impl Sink for Feed<'_> {
         let mut s = self.live.state();
         if self.stop.load(Ordering::Relaxed) || s.params.is_none() || (s.recent.is_empty() && !key) { return }
         s.seq += 1;
-        let frame = Arc::new(Frame { seq: s.seq, data, time: self.clock, duration: self.duration, key, at: Instant::now() });
+        if !self.live.record_audio.load(Ordering::Relaxed) { self.pending.clear(); }
+        let frame = Arc::new(Frame { sound:std::mem::take(&mut self.pending), seq: s.seq, data, time: self.clock, duration: self.duration, key, at: Instant::now() });
         self.clock += self.duration as u64;
         if let Some(w) = &mut s.writer {
-            if let Err(e) = w.add(&frame.data, frame.duration, key) {
+            if let Err(e) = w.frame(&frame) {
                 s.record_error = format!("Recording stopped: {e}");
                 s.writer = None;
                 s.recording = None;
@@ -313,10 +323,19 @@ impl Sink for Feed<'_> {
         self.live.news.notify_all();
     }
     fn audio(&mut self, format: &Audio, data: &[u8]) {
-        if self.live.state().listeners.is_empty() { self.decoder = None; return }
+        if self.live.record_audio.load(Ordering::Relaxed) && self.pending.len()<64 && data.len()<=16384 {
+            if let Audio::Aac{rate,channels}=*format {
+                if (8000..=65535).contains(&rate) && (1..=2).contains(&channels) {
+                    self.pending.push(AudioPacket::Aac{rate,channels,data:data.to_vec()});
+                }
+            }
+        }
+        let plain=self.live.record_audio.load(Ordering::Relaxed) && self.pending.len()<64 && matches!(format,Audio::Plain{..});
+        if !plain && self.live.state().listeners.is_empty() { self.decoder = None; return }
         let decoder = self.decoder.get_or_insert_with(|| crate::audio::Decoder::new(format));
         let pcm = decoder.decode(data);
         if pcm.is_empty() { return }
+        if plain { self.pending.push(AudioPacket::Pcm(pcm.clone())); }
         self.live.state().listeners.retain(|l| !matches!(l.try_send(pcm.clone()), Err(std::sync::mpsc::TrySendError::Disconnected(_))));
     }
     fn ready(&mut self, audio: Option<&Audio>, name: &str) {
@@ -329,7 +348,7 @@ impl Sink for Feed<'_> {
 /// Play a film (see examples/people.rs) at 15 pictures a second, as a camera would send it.
 #[cfg(test)]
 pub fn play_film(live: &Live, film: &[u8]) {
-    let mut feed = Feed { live, stop: Default::default(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
+    let mut feed = Feed { pending:vec![], live, stop: Default::default(), held: None, last: 0, duration: 6000, clock: 0, count: 0, since: Instant::now(), decoder: None };
     let (mut rest, mut sorter, start) = (film, mp4::Sorter::default(), Instant::now());
     for n in 0u32.. {
         let Some((size, r)) = rest.split_first_chunk::<4>() else { return };

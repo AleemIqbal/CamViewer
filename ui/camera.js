@@ -459,16 +459,19 @@ const SECTIONS = {
         s.value = cam.audio_format;
         s.onchange = () => attempt(s,() => save("audio_format",+s.value),() => s.value = cam.audio_format,"Audio format changed");
         return s; })())))]],
+  siren:["Siren","alarm",()=>[window.camPrefs.siren()]],
   recording:["Recording","sd",() => {
+    const local=[group("Recording location",window.camPrefs.storage()),group("On this device",motionSwitch(),window.cameraExtras?.(true) || "")];
+    if(!cam)return [...local,group("Memory card",small(problem || "Waiting for the camera…"))];
     const [total,,free] = String(cam.sd_capacity || "").split("|"), card = cam.sd_status!==5;
-    return [group("On this device",motionSwitch()),group("Memory card",info([["Status",SD[cam.sd_status] || "Unknown"],...(card ? [["Size",total+" MB"],["Free",free+" MB"]] : [])]),
+    return [...local,group("Memory card",info([["Status",SD[cam.sd_status] || "Unknown"],...(card ? [["Size",total+" MB"],["Free",free+" MB"]] : [])]),
       small("Recordings you start in CamViewer are saved on this device and do not need a card."),
       ...(card ? [action("Format card","Permanently erases every recording on the card.","Format",
         b => confirm("Erase the memory card in the camera? Every recording on it will be deleted. This cannot be undone.") &&
           attempt(b,() => act("format_sd"),null,"Formatting started"),{className:"danger"})] : [])),
     group("Recording on the card",
       ...needs("record_mode",() => row("Record","",choose("record_mode",[[1,"All day"],[2,"Alarms"],[3,"Both"],[0,"Off"]]))),
-      ...needs("record_quality",() => row("Quality","",choose("record_quality",[[1,"Low"],[2,"Medium"],[3,"High"]]))),
+      ...needs("record_quality",() => row("Quality","Full HD requires camera support.",choose("record_quality",[[1,"SD"],[2,"HD"],[3,"Full HD"]],"SD card quality"))),
       ...needs("record_audio",() => toggle("record_audio","Record sound","")),
       ...needs("record_loop",() => toggle("record_loop","Replace oldest when full","")))]; }],
   device:["Device","device",() => [
@@ -492,6 +495,7 @@ function appSwitch(title,hint,on,change) {
 }
 function appSettings() {
   const out = [group("Motion recording",motionSwitch()),group("When a person shows",personSwitch())];
+  if (window.cameraExtras) out.push(window.cameraExtras());
   if (background) out.push(group("In the background",
     appSwitch("Picture-in-picture on minimize","Minimize CamViewer to keep the live camera above other windows. Press Esc to return.",background.pip_on_minimize===true,
       async on => { ({background} = await api("/api/app",{pip_on_minimize:on})); }),
@@ -513,6 +517,7 @@ function appSettings() {
 SECTIONS.app = ["App","home",appSettings];
 let section = "alarm";
 function show(name) {
+  window.camPrefs.close();
   section = name;
   for (const b of nav.children) {
     if (b.dataset.section!==name) { b.removeAttribute("aria-current"); continue; }
@@ -522,7 +527,7 @@ function show(name) {
   $("#hubTitle").textContent = SECTIONS[name][0];
   pane.scrollTop = 0;
   if (name==="app") api("/api/app").then(a => { background = a.background; if (hub.open && section==="app") pane.replaceChildren(...appSettings()); },() => {});
-  if (cam || name==="app") return pane.replaceChildren(...SECTIONS[name][2]().flat());
+  if (cam || ["app","siren","recording"].includes(name)) return pane.replaceChildren(...SECTIONS[name][2]().flat());
   const retry = el("button",{type:"button",className:"btn",textContent:"Try again"});
   retry.onclick = async () => { await attempt(retry,load); show(section); };
   pane.replaceChildren(el("div",{className:"empty"},el("p",{textContent:problem}),retry,
@@ -536,14 +541,20 @@ for (const [name,[title,symbol]] of Object.entries(SECTIONS)) {
 function connection() { hub.close(); $("#setup").click(); }
 nav.append(el("button",{type:"button",onclick:connection},icon("link"),el("span",{textContent:"Connection"})));
 $("#closeHub").onclick = () => hub.close();
+hub.addEventListener("close",()=>window.camPrefs.close());
 $("#armed").onclick = () => { section = "alarm"; $("#settingsBtn").click(); };
 $("#settingsBtn").onclick = async () => {
   if (!configured) return $("#setup").click();
   hub.showModal();
-  $("#hubTitle").textContent = "Camera settings";
-  pane.replaceChildren(small("Reading settings from the camera…"));
+  show(section);
   await load();
-  if (hub.open) show(section);
+  if (hub.open && !["app","siren"].includes(section)) {
+    if(section==="recording"){
+      const sections=SECTIONS.recording[2]();
+      while(pane.children.length>2)pane.lastElementChild.remove();
+      pane.append(...sections.slice(2));
+    }else show(section);
+  }
 };
 
 // Load once the camera is known, and again after it reconnects.

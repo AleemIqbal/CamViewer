@@ -4,7 +4,7 @@ const settings = $("#audioSettings");
 const check = $("#checkAudio");
 settings.onclick = () => $("#setup").click();
 const status = $("#audioStatus"), meter = $("#level"), volume = $("#volume");
-let active, local, gain;
+let active, local, gain, listening;
 const SIREN = 30;                // seconds, as in the V380 app
 async function request(action, token, body, signal, mode) {
   const headers = {"X-CamViewer":"audio"};
@@ -35,7 +35,7 @@ function endSession(message="Audio off") {
     session.button.setAttribute("aria-pressed","false");
     (session.button.querySelector("b") || session.button).textContent = session.name;
   }
-  gain = null;
+  if (gain) gain.gain.value = window.replaying ? 0 : volume.value/100;
   meter.value = 0;
   settings.hidden = true;
   status.textContent = message;
@@ -101,24 +101,25 @@ function send(s,samples) {
 }
 async function receive(s) {
   const ctx = s.context;
+  gain?.disconnect();
   gain = ctx.createGain();
-  gain.gain.value = volume.value/100;
+  gain.gain.value = window.replaying || active?.button===speak ? 0 : volume.value/100;
   gain.connect(ctx.destination);
   const response = await request("listen",null,null,s.controller.signal);
   const reader = response.body.getReader();
   let start = 0, leftover;
-  while (s===active) {
+  while (s===listening) {
     const {value,done} = await reader.read();
     if (done) throw Error("Camera audio ended. Check RTSP audio settings.");
-    if (s!==active) return;
+    if (s!==listening) return;
     const bytes = new Uint8Array(value.length+(leftover===undefined ? 0 : 1));
     if (leftover!==undefined) bytes[0]=leftover;
     bytes.set(value,bytes.length-value.length);
     leftover = bytes.length%2 ? bytes[bytes.length-1] : undefined;
     const samples = new Int16Array(bytes.buffer,0,Math.floor(bytes.length/2));
     if (!samples.length) continue;
-    status.textContent = "Listening to camera";
-    showLevel(samples);
+    s.attempts=0;
+    if (!active && !local) { status.textContent = window.replaying?"Listening paused during replay":"Listening to camera"; showLevel(samples); }
     const buffer = ctx.createBuffer(1,samples.length,8000);
     const channel = buffer.getChannelData(0);
     for (let i=0;i<samples.length;i++) channel[i] = samples[i]/32768;
@@ -131,11 +132,67 @@ async function receive(s) {
     start += buffer.duration;
   }
 }
+document.addEventListener("replay",()=>{if(gain)gain.gain.value=window.replaying || active?.button===speak ? 0 : volume.value/100;});
+// Keep slider feedback immediate and serialize commits so an older save cannot win.
+let pendingVolume, savingVolume = false, volumeTimer;
+async function saveVolume() {
+  clearTimeout(volumeTimer);
+  if (savingVolume) return;
+  savingVolume = true;
+  try {
+    while (pendingVolume !== undefined) {
+      const value = pendingVolume;
+      pendingVolume = undefined;
+      try { await api("/api/local-volume", {value}, true); }
+      catch { if (pendingVolume === undefined) toast("Couldn’t save local volume. Adjust it again to retry."); }
+    }
+  } finally { savingVolume = false; }
+}
 volume.oninput = () => {
   $("#volumeValue").textContent = volume.value+"%";
-  if (gain) gain.gain.value = volume.value/100;
+  if (gain && !window.replaying && active?.button!==speak) gain.gain.value = volume.value/100;
   if (local) local.gain.gain.value = volume.value/300;
+  pendingVolume = Number(volume.value);
+  clearTimeout(volumeTimer);
+  volumeTimer = setTimeout(saveVolume, 300);
 };
+volume.onchange = saveVolume;
+window.addEventListener("pagehide", saveVolume);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveVolume(); });
+function stopListening() {
+  const old = listening;
+  if (!old) return;
+  listening = gain = null;
+  old.controller.abort();
+  old.context.close().catch(()=>{});
+  listen.setAttribute("aria-pressed","false");
+  listen.querySelector("b").textContent = "Listen";
+  if (!active) { meter.value = 0; status.textContent = "Audio off"; }
+}
+async function toggleListen() {
+  if (listening) return stopListening();
+  const s = listening = {controller:new AbortController(),context:new AudioContext()};
+  listen.setAttribute("aria-pressed","true");
+  listen.querySelector("b").textContent = "Stop";
+  s.attempts=0;
+  while (s===listening) {
+    try {
+      await s.context.resume();
+      if (s!==listening) return;
+      if (!active) status.textContent = "Connecting camera audio…";
+      await receive(s);
+    } catch(e) {
+      if (s!==listening) return;
+      if (++s.attempts>=6 || /no microphone|not supported/i.test(e.message)) {
+        stopListening();
+        if (!active) status.textContent = e.message;
+        return;
+      }
+      if (!active) status.textContent = "Reconnecting audio…";
+      await new Promise(r=>setTimeout(r,1500));
+    }
+  }
+}
 async function connect(button) {
   if (active?.button === button) return endSession();
   endSession();
@@ -144,7 +201,7 @@ async function connect(button) {
     controller:new AbortController(),queue:[]};
   button.setAttribute("aria-pressed","true");
   button.querySelector("b").textContent = "Stop";
-  status.textContent = button===listen ? "Connecting camera audio…" : "Checking camera speaker…";
+  status.textContent = "Checking camera speaker…";
   try {
     if (button===speak && (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia))
       throw Error("The microphone is unavailable on this device.");
@@ -153,7 +210,7 @@ async function connect(button) {
       await s.context.resume();
       if (s!==active) return;
     }
-    if (button===listen) return await receive(s);
+    if (gain && button===speak) gain.gain.value = 0;
     async function startSpeaker() {
       status.textContent = "Connecting camera speaker…";
       const result = await (await request("start",null,null,undefined,button===siren ? "alarm" : "speak")).json();
@@ -164,19 +221,14 @@ async function connect(button) {
     }
     if (button===siren) {
       if (!await startSpeaker()) return;
-      let phase=0;
       const ends = Date.now()+SIREN*1000, left = $("#sirenLeft"), seconds = left.querySelector("b");
-      let count = 0;
+      // The native engine plays the chosen sound. Keep the camera session
+      // alive only while the user can still stop it from this window.
+      const heartbeat = new Int16Array(640);
       const pulse = () => {
         if (s!==active) return;
         if (Date.now()>=ends) return endSession("Camera siren ended");
-        const data = new Int16Array(640);
-        for (let i=0;i<data.length;i++) {
-          phase += Math.PI*2*(count%10<5 ? 740 : 990)/8000;
-          data[i] = 11500*Math.sin(phase);
-        }
-        send(s,data);
-        count++;
+        send(s,heartbeat);
         seconds.textContent = Math.max(0,Math.ceil((ends-Date.now())/1000))+"s";
         left.hidden = false;
       };
@@ -212,7 +264,8 @@ async function connect(button) {
     s.timer = setTimeout(()=>{if (s===active) endSession("45-second talk limit reached. Tap Speak again.");},45000);
   } catch(e) { report(s,e); }
 }
-for (const button of [listen,speak,siren]) button.onclick = ()=>connect(button);
+listen.onclick = toggleListen;
+for (const button of [speak,siren]) button.onclick = ()=>connect(button);
 $("#audioMore").onclick = () => {
   const tools = $("#audioTools");
   tools.hidden = !tools.hidden;
@@ -248,11 +301,12 @@ alarmBtn.onclick = async () => {
     await ctx.resume();
   } catch { stopLocal(); status.textContent = "Browser audio unavailable."; }
 };
-function shutdown(){endSession();stopLocal();}
+function stopSending(){endSession();stopLocal();}
+function shutdown(){stopListening();stopSending();}
 window.addEventListener("pagehide",shutdown);
-document.addEventListener("camera-changed",shutdown);
-document.addEventListener("visibilitychange",()=>{ if (document.hidden) shutdown(); });
-document.addEventListener("keydown",e=>{if (e.key==="Escape") shutdown();});
-window.addEventListener("hashchange",shutdown);
-for (const id of ["#settingsBtn","#setup"]) $(id).addEventListener("click",shutdown,true);
+document.addEventListener("camera-changed",stopSending);
+document.addEventListener("visibilitychange",()=>{ if (document.hidden) stopSending(); });
+document.addEventListener("keydown",e=>{if (e.key==="Escape") stopSending();});
+window.addEventListener("hashchange",stopSending);
+for (const id of ["#settingsBtn","#setup"]) $(id).addEventListener("click",stopSending,true);
 })();

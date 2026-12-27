@@ -131,6 +131,8 @@ mod window {
             static BAR: OnceLock<u32> = OnceLock::new();
             match m {
                 CALL => match l.0 as u32 { WM_LBUTTONUP | NIN_BALLOONUSERCLICK => say("show"), WM_RBUTTONUP => menu(window), _ => {} },
+                WM_DISPLAYCHANGE => say("screens"),
+                WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => say("screens"),
                 WM_QUERYENDSESSION => return LRESULT(1),
                 // Windows is shutting down: finish the recordings first.
                 WM_ENDSESSION => if let (true, Some((_, app))) = (w.0 != 0, SEND.get()) { app.close() },
@@ -169,6 +171,26 @@ mod window {
 
     /// Picture in picture: a small window without a frame, above all others. It opens where it was left last time,
     /// or in the corner of the same screen when there is no such place or its screen is gone.
+    fn visible_bounds(window: &Window, p: [i32; 4]) -> [i32; 4] {
+        use windows::Win32::{Foundation::{HWND, RECT}, Graphics::Gdi::*};
+        let [x,y,w,h] = p;
+        let rect = RECT { left:x, top:y, right:x.saturating_add(w), bottom:y.saturating_add(h) };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let m = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+            let target = if m.is_invalid() { MonitorFromWindow(HWND(window.hwnd() as _),MONITOR_DEFAULTTONEAREST) } else { m };
+            if !GetMonitorInfoW(target,&mut info).as_bool() { return p }
+        }
+        let r=info.rcWork;
+        let w=w.clamp(1,(r.right-r.left).max(1));
+        let h=h.clamp(1,(r.bottom-r.top).max(1));
+        [x.clamp(r.left,r.right-w),y.clamp(r.top,r.bottom-h),w,h]
+    }
+    fn fit_pip(window: &Window, preferred: [i32;4]) {
+        let [x,y,w,h]=visible_bounds(window,preferred);
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(x,y));
+        window.set_inner_size(tao::dpi::PhysicalSize::new(w as u32,h as u32));
+    }
     fn shrink(window: &Window, last: Option<[i32; 4]>) -> Place {
         use windows::Win32::{Foundation::{HWND, POINT}, Graphics::Gdi::*};
         let maximized = window.is_maximized();
@@ -176,7 +198,7 @@ mod window {
         let before = (window.outer_position().unwrap_or_default(), window.inner_size(), maximized);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let (screen, here) = unsafe {
-            let there = last.map(|[x, y, w, h]| MonitorFromPoint(POINT { x: x + w / 2, y: y + h / 2 }, MONITOR_DEFAULTTONULL)).filter(|m| !m.is_invalid());
+            let there = last.map(|[x, y, w, h]| MonitorFromPoint(POINT { x: x.saturating_add(w / 2), y: y.saturating_add(h / 2) }, MONITOR_DEFAULTTONULL)).filter(|m| !m.is_invalid());
             (there.unwrap_or_else(|| MonitorFromWindow(HWND(window.hwnd() as _), MONITOR_DEFAULTTONEAREST)), there.is_some())
         };
         let found = unsafe { GetMonitorInfoW(screen, &mut info) }.as_bool();
@@ -191,6 +213,7 @@ mod window {
         if let (true, Some([x, y, ..])) = (here, last) { window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y)) }
         window.set_inner_size(tao::dpi::PhysicalSize::new(w, h));
         if found && !here { window.set_outer_position(tao::dpi::PhysicalPosition::new(info.rcWork.right - w - gap, info.rcWork.bottom - h - gap)) }
+        if let Some(p) = pip_place(window) { fit_pip(window,p) }
         before
     }
     /// The small window's place, as `shrink` takes it.
@@ -204,7 +227,12 @@ mod window {
         window.set_decorations(true);
         window.set_min_inner_size(Some(SMALLEST));
         window.set_inner_size(size);
-        window.set_outer_position(position);
+        let outer = window.outer_size();
+        let [x,y,w,h] = visible_bounds(window,[position.x,position.y,outer.width as i32,outer.height as i32]);
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(x,y));
+        if w as u32 != outer.width || h as u32 != outer.height {
+            window.set_inner_size(tao::dpi::PhysicalSize::new((w as u32).saturating_sub(outer.width.saturating_sub(size.width)),(h as u32).saturating_sub(outer.height.saturating_sub(size.height))));
+        }
         if maximized { window.set_maximized(true) }
         window.set_focus();
     }
@@ -256,6 +284,8 @@ mod window {
         let events = EventLoopBuilder::<String>::with_user_event().build();
         let send = events.create_proxy();
         listen(send.clone());
+        let alerts=std::sync::Mutex::new(send.clone());
+        let _=camviewer::alerts::DESKTOP.set(Box::new(move |text| {let _=alerts.lock().unwrap().send_event(format!("alert:{text}"));}));
         let screen = events.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor()));
         let (w, h) = screen.map_or((1280., 800.), |s| ((s.width * 0.9).min(1440.), (s.height * 0.85).min(900.)));
         let icon = tao::window::Icon::from_rgba(include_bytes!("../assets/icon64.rgba").to_vec(), 64, 64)?;
@@ -263,6 +293,7 @@ mod window {
             .with_inner_size(tao::dpi::LogicalSize::new(w, h)).with_min_inner_size(SMALLEST)
             .with_visible(false).build(&events)?;
         let mut context = WebContext::new(Some(PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("CamViewer").join("WebView")));
+        let _ = camviewer::storage::OWNER.set(window.hwnd() as isize);
         let tray = tray::Tray::new(send.clone(), app.clone()).ok();
         let mut view = None;
         if !quiet || tray.is_none() {
@@ -271,6 +302,8 @@ mod window {
         }
         let mut before = None;
         let mut opened = None;                              // the small window's place when it opened
+        let mut screens: Option<Instant> = None;
+        let mut dragged = false;
         let mut moved: Option<Instant> = None;              // it was moved or resized since, last at this time
         events.run(move |event, _, flow| {
             let mut quit = false;
@@ -280,12 +313,26 @@ mod window {
                 Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => true,
                 _ => false,
             };
+            if screens.is_some_and(|t| t.elapsed()>=REST) {
+                screens = None;
+                if before.is_some() && !minimized(&window) {
+                    if let Some(p) = app.pip_place().or(opened).or_else(|| pip_place(&window)) {
+                        fit_pip(&window,p);
+                        if let Some(v)=&view { let _=v.evaluate_script("window.desktopPip?.(true); window.dispatchEvent(new Event('resize'))"); }
+                    }
+                }
+            }
             if before.is_some() && moved.is_some_and(|t| leaving || t.elapsed() >= REST) {
                 moved = None;
-                if let Some(p) = pip_place(&window).filter(|p| Some(*p) != opened) { app.keep_pip_place(p); opened = None }
+                if dragged && screens.is_none() {
+                    if let Some(p) = pip_place(&window) { app.keep_pip_place(visible_bounds(&window,p)); opened = Some(p) }
+                }
+                dragged = false;
             }
             match event {
                 Event::UserEvent(said) => match said.as_str() {
+                    s if s.starts_with("alert:") => if let Some(t)=&tray {t.tell("CamViewer • Motion event",&s[6..])},
+                    "screens" => { dragged=false; screens=Some(Instant::now()); },
                     "fullscreen" => window.set_fullscreen(Some(Fullscreen::Borderless(None))),
                     "window" => window.set_fullscreen(None),
                     "pip-on" => if before.is_none() { before = Some(shrink(&window, app.pip_place())); (opened, moved) = (pip_place(&window), None) },
@@ -300,7 +347,7 @@ mod window {
                         }
                     }
                     "pip-off" => if let Some(b) = before.take() { restore(&window, b) },
-                    m if m.starts_with("move-") && before.is_some() => grab(&window, &m[5..]),
+                    m if m.starts_with("move-") && before.is_some() => { dragged=true; grab(&window, &m[5..]); },
                     "chrome" => open_chrome(&address),
                     "show" => {
                         if view.is_none() { view = page(&window, &mut context, &address, send.clone()).ok() }
@@ -341,7 +388,7 @@ mod window {
                 }
                 _ => {}
             }
-            *flow = match moved.filter(|_| before.is_some()) { Some(t) => ControlFlow::WaitUntil(t + REST), None => ControlFlow::Wait };
+            *flow = match screens.or(moved.filter(|_| before.is_some())) { Some(t) => ControlFlow::WaitUntil(t + REST), None => ControlFlow::Wait };
             if quit {
                 window.set_visible(false);
                 if let Some(t) = &tray { t.remove() }

@@ -47,8 +47,29 @@ vm.runInNewContext(read('intercom.js'),ctx);
  assert.equal(pulse,null);
  assert.equal($("#sirenLeft").hidden,true);
  calls.length=0;
+ const saved=[],errors=[];
+ let finish;
+ ctx.toast=msg=>errors.push(msg);
+ ctx.api=async(path,body,keepalive)=>{
+   assert.equal(path,"/api/local-volume");assert.equal(keepalive,true);
+   saved.push(body.value);
+   if(saved.length===1) await new Promise(resolve=>finish=resolve);
+ };
  $("#volume").value="43";$("#volume").oninput();
  assert.equal($("#volumeValue").textContent,"43%");
+ const firstSave=$("#volume").onchange();
+ for(const value of ["100","0"]){
+   $("#volume").value=value;$("#volume").oninput();await $("#volume").onchange();
+ }
+ assert.deepEqual(saved,[43]);
+ finish();await firstSave;
+ assert.deepEqual(saved,[43,0]);
+ assert.equal($("#volumeValue").textContent,"0%");
+ assert.deepEqual(errors,[]);
+ ctx.api=async()=>{throw Error("Disk full")};
+ $("#volume").value="7";$("#volume").oninput();await $("#volume").onchange();
+ assert.match(errors[0],/save local volume/);
+ console.log("Queued volume changes, mute and save failure passed");
  await $("#speak").onclick();worklet.port.onmessage({data:new Int16Array(640)});await $("#speak").onclick();
  assert.deepEqual(calls.splice(0),["check","mic.js","mic","start","send","stop"]);
  assert(stopped);

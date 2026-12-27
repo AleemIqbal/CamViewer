@@ -172,18 +172,21 @@ function render() {
   const {brightness,contrast,saturation,mirror,invert} = settings;
   const filter = 'brightness('+brightness+'%) contrast('+contrast+'%) saturate('+saturation+'%)';
   const x = (mirror ? -1 : 1)*(invert ? -1 : 1), y = invert ? -1 : 1;
-  const following = tracking && Date.now()-lastMotion < 3500;
-  const scale = following ? Math.max(1.65,zoom) : zoom;
+  const subject=motion.zoom && !window.replaying && window.aiSubject;
+  const following=!!subject || (tracking && Date.now()-lastMotion < 3500 && !window.replaying);
+  const scale = subject ? Math.max(zoom,subject.zoom) : following ? Math.max(1.65,zoom) : zoom;
   const w = video.clientWidth, h = video.clientHeight;
-  const left = following ? limit(x*(50-target[0])/100*w*scale,w,scale) : panX;
-  const top = following ? limit(y*(50-target[1])/100*h*scale,h,scale) : panY;
+  const fit=Math.min(w/(img.videoWidth||w||1),h/(img.videoHeight||h||1));
+  const focus=subject ? [50+(subject.x-.5)*100*fit*img.videoWidth/(w||1),50+(subject.y-.5)*100*fit*img.videoHeight/(h||1)] : target;
+  const left = following ? limit(x*(50-focus[0])/100*w*scale,w,scale) : panX;
+  const top = following ? limit(y*(50-focus[1])/100*h*scale,h,scale) : panY;
   video.classList.toggle("zoomed",zoom>1);
   video.classList.toggle("following",following);
   $("#zoomReset").hidden = zoom===1 || !live;
   $("#zoomLevel").textContent = zoom.toFixed(1)+"×";
   img.style.filter = filter;
   img.style.transform = 'translate('+left+'px,'+top+'px) scale('+x*scale+','+y*scale+')';
-  $("#people").style.transform = img.style.transform;
+  $("#people").style.transform = $("#thermal").style.transform = img.style.transform;
   if ($("#preview")) {
     $("#preview").style.filter = filter;
     $("#preview").style.transform = 'scale('+x+','+y+')';
@@ -257,16 +260,23 @@ function drawPeople(list) {
 }
 async function lookForPeople() {
   let pause = 1000;
-  if (document.body.dataset.page==="live" && !document.hidden && (motion.highlight || motion.siren)) {
+  if (document.body.dataset.page==="live" && !document.hidden && (motion.highlight || motion.siren || motion.zoom)) {
     try {
       const s = await api("/api/people");
-      drawPeople(motion.highlight && live && hasFrame ? s.people : []);
+      const list=live && hasFrame && !window.replaying ? s.people : [];
+      drawPeople(motion.highlight ? list : []);
+      const hit=list.find(p=>p[0]===window.aiSubject?.id) || list[0];
+      if (hit && motion.zoom) {
+        const [id,[l,t,r,b]]=hit;
+        window.aiSubject={id,x:(l+r)/2,y:(t+b)/2,zoom:Math.max(1.15,Math.min(3.5,.8/Math.max(.1,b-t,r-l)))};
+      } else window.aiSubject=null;
+      render();
       sirenAuto.hidden = !s.siren;
       if (s.error && s.error!==sirenError) toast("Siren: "+s.error);
       sirenError = s.error;
       pause = 250;
     } catch { drawPeople([]); }
-  } else { drawPeople([]); sirenAuto.hidden = true; }
+  } else { if(window.aiSubject){ window.aiSubject=null; render(); } drawPeople([]); sirenAuto.hidden = true; }
   setTimeout(lookForPeople,pause);
 }
 lookForPeople();
@@ -318,7 +328,7 @@ function motionOptions() {
 }
 $("#track").onclick = motionOptions;
 setInterval(() => {
-  if (!live || !hasFrame || !(tracking || alarm) || document.hidden) {
+  if (window.replaying || !live || !hasFrame || !(tracking || alarm) || document.hidden) {
     previous = null;
     if (lastMotion || !$("#monitor").hidden) { lastMotion = 0; render(); }
     return;
@@ -432,7 +442,7 @@ async function cameras() {
     add.textContent = "Add camera";
     add.onclick = () => { dialog.close(); openSettings(true); };
     body.append(add);
-    if (list.length>1) note("Only the camera you are viewing saves motion clips. Switching changes it on every open device.");
+    if (list.length>1) note("Use the AI tab to keep a saved camera recording people when you switch views.");
   } catch(e) { if (id===generation) body.textContent = e.message; }
 }
 $("#cameraMenu").onclick = cameras;

@@ -2,6 +2,29 @@
 (() => {
 const box = $("#gridTiles"), note = $("#gridNote");
 const layout = $("#gridLayout"), compact = matchMedia("(max-width:720px)");
+const edit=$("#editGrid"),reset=$("#resetGrid");
+let editing=false,preferences={};
+try {preferences=JSON.parse(localStorage.getItem("tile-layouts")||"{}")}catch{}
+const profile=()=>compact.matches?"phone":"wide";
+const settings=()=>preferences[profile()]??={order:[],sizes:{},columns:"auto"};
+const save=()=>localStorage.setItem("tile-layouts",JSON.stringify(preferences));
+const keys=()=>[...box.children].map(n=>n.dataset.id);
+function arrange(){
+  const p=settings(), custom=editing || p.order.length || Object.keys(p.sizes).length;
+  box.classList.toggle("custom",!!custom);
+  const ids=keys(),cols=+layout.value || (compact.matches?2:Math.min(3,Math.max(1,ids.length)));
+  if(custom){
+    box.style.setProperty("--columns",cols);
+    box.style.setProperty("--unit",Math.max(44,Math.round((box.clientWidth-8*(cols-1))/cols*9/16/2)-4)+"px");
+  }
+  const order=[...new Set([...p.order,...ids])];
+  for(const n of box.children){
+    const [x,y]=p.sizes[n.dataset.id]||[1,2];
+    n.style.order=custom?order.indexOf(n.dataset.id):"";
+    n.style.gridColumn=custom?"span "+Math.min(x,cols):"";
+    n.style.gridRow=custom?"span "+y:"";
+  }
+}
 function applyLayout() {
   for (const option of layout.options) option.hidden = compact.matches && Number(option.value)>2;
   if (compact.matches && Number(layout.value)>2) layout.value = "2";
@@ -12,10 +35,72 @@ function applyLayout() {
     box.dataset.layout = layout.value;
     box.style.setProperty("--columns",layout.value);
   }
+  arrange();
 }
-layout.onchange = applyLayout;
-compact.addEventListener("change",applyLayout);
-applyLayout();
+layout.onchange=()=>{settings().columns=layout.value;save();applyLayout()};
+function restoreLayout(){layout.value=settings().columns;applyLayout()}
+compact.addEventListener("change",restoreLayout);
+restoreLayout();
+new ResizeObserver(arrange).observe(box);
+edit.onclick=()=>{
+  editing=!editing;reset.hidden=!editing;
+  edit.setAttribute("aria-pressed",editing);
+  edit.textContent=editing?"Done":"Edit layout";
+  box.classList.toggle("editing",editing);$("#gridPage").classList.toggle("editing",editing);
+  if(editing){note.hidden=false;note.dataset.previous=note.textContent;note.textContent="Drag to reorder. Drag the corner to resize. Arrow keys reorder, Shift + arrows resize."}
+  else { note.textContent=note.dataset.previous||""; applyLayout(); }
+  arrange();
+};
+reset.onclick=()=>{delete preferences[profile()];save();restoreLayout()};
+function reorder(id,target){
+  const p=settings(), order=[...new Set([...p.order,...keys()])].filter(k=>keys().includes(k));
+  const at=order.indexOf(target);
+  if(at<0 || !order.includes(id))return;
+  order.splice(order.indexOf(id),1);order.splice(at,0,id);p.order=order;arrange();
+}
+function resize(id,w,h){
+  settings().sizes[id]=[Math.max(1,Math.min(+box.style.getPropertyValue("--columns"),w)),Math.max(1,Math.min(8,h))];
+  arrange();
+}
+function handles(n,id){
+  n.dataset.id=id;
+  const grip=make("span",{className:"sizeGrip",textContent:"⤡",title:"Resize tile"});
+  n.append(grip);
+  let drag;
+  n.onpointerdown=e=>{
+    if(!editing || e.button!==0)return;
+    n.setPointerCapture(e.pointerId);n.classList.add("dragging");
+    drag={resize:e.target===grip,at:n.getBoundingClientRect()};
+  };
+  n.onpointermove=e=>{
+    if(!drag || !n.hasPointerCapture(e.pointerId))return;
+    if(drag.resize){
+      const unit=(box.clientWidth+8)/Number(box.style.getPropertyValue("--columns"));
+      resize(id,Math.round((e.clientX-drag.at.left+8)/unit),Math.round((e.clientY-drag.at.top+8)/(parseFloat(box.style.getPropertyValue("--unit"))+8)));
+    }else{
+      drag.target?.classList.remove("destination");
+      drag.target=document.elementFromPoint(e.clientX,e.clientY)?.closest(".gridTile");
+      if(drag.target!==n)drag.target?.classList.add("destination");
+    }
+  };
+  n.onlostpointercapture=()=>{
+    if(drag?.target){drag.target.classList.remove("destination");reorder(id,drag.target.dataset.id)}
+    n.classList.remove("dragging");drag=null;save();
+  };
+  n.onkeydown=e=>{
+    if(!editing || !e.key.startsWith("Arrow"))return;
+    e.preventDefault();e.stopPropagation();
+    const dir=["ArrowLeft","ArrowUp"].includes(e.key)?-1:1;
+    if(e.shiftKey){
+      const [x,y]=settings().sizes[id]||[1,2];
+      if(["ArrowLeft","ArrowRight"].includes(e.key))resize(id,x+dir,y);else resize(id,x,y+dir);
+    }else{
+      const order=[...box.children].sort((a,b)=>a.style.order-b.style.order).map(n=>n.dataset.id);
+      reorder(id,order[order.indexOf(id)+dir]);
+    }
+    save();
+  };
+}
 let turn = 0, control = null, tiles = [];
 const make = (tag,props={},...children) => { const n = Object.assign(document.createElement(tag),props); n.append(...children); return n; };
 
@@ -23,7 +108,8 @@ function tile(camera) {
   const video = make("video",{muted:true,playsInline:true,autoplay:true}), status = make("small",{textContent:"Connecting…"});
   const node = make("button",{className:"gridTile"},video,make("span",{className:"tileText"},make("b",{textContent:camera.name}),status));
   node.setAttribute("aria-label","Open "+camera.name);
-  node.onclick = () => openCamera(camera,node);
+  handles(node,String(camera.id));
+  node.onclick = () => {if(!editing)openCamera(camera,node)};
   let source = null, buffer = null, waiting = [], address = "";
   const say = text => { status.textContent = text; };
   const how = camera.v380 ? "Live · V380" : "Live";
@@ -95,6 +181,7 @@ function show({cameras:list,twice}) {
   tiles = list.map(tile);
   box.replaceChildren(...tiles.map(t => t.node));
   box.dataset.count = Math.min(list.length,5);
+  arrange();
   note.textContent = list.length ? list.length===1 ? "Add another camera to see them side by side." : "" : "No cameras yet. Add your first one.";
   if (twice) note.append("Is one of these cameras showing twice? Choose it under “Same camera on V380”. ",
     make("button",{textContent:"Open V380 Servers",onclick:() => window.setUpServer("v380",false)}));

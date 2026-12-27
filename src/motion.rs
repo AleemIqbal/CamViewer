@@ -1,8 +1,11 @@
 //! Save a short video on this device when something moves in the picture.
+use crate::analytics::{self,Options,Preview,Tags,Rules};
+use std::sync::atomic::{AtomicBool,Ordering};
 use crate::live::{clip_name, Frame, Live};
 use crate::mp4::{Params, Writer, PART};
 use crate::decode::Want;
-use crate::person::{Changed, Look, Lookout};
+use crate::storage::Storage;
+use crate::person::{Changed, Look, Lookout, Scene};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +18,7 @@ const SPARE: u64 = 1_000_000_000;                     // always leave this much 
 
 #[derive(Default, Clone)]
 pub struct Status {
+    pub options:Options, pub camera:String,
     pub on: bool, pub people: bool,             // save clips, and only of people
     pub siren: bool, pub highlight: bool,       // what to do when a person shows
      pub saving: bool, pub saved: u32, pub error: String, pub suffix: String }
@@ -24,7 +28,7 @@ pub type Shown = (u32, [f32; 4]);
 #[derive(Default)]
 struct View { people: Vec<Shown>, last: Option<Instant>, blind: Option<Instant> }
 
-pub struct Motion { pub status: Mutex<Status>, quiet: Mutex<Instant>, view: Mutex<View>, folder: PathBuf }
+pub struct Motion { ended:AtomicBool, heat:Mutex<Vec<u32>>, pub status: Mutex<Status>, quiet: Mutex<Instant>, view: Mutex<View>, storage: Arc<Storage> }
 
 /// Small grey pictures, one after another.
 #[derive(Default)]
@@ -74,31 +78,46 @@ pub fn annexb(params: &Params, frame: &Frame) -> Vec<u8> {
     out
 }
 
-struct Clip { writer: Writer, began: Instant, moved: Instant }
+struct Clip { best:Option<Preview>, tags:Tags, count:usize, writer: Writer, began: Instant, moved: Instant }
 
 impl Motion {
     pub fn new(folder: PathBuf, live: Arc<Live>) -> Arc<Motion> {
+        Self::with_storage(Storage::new(folder,None),live)
+    }
+    pub fn with_storage(storage:Arc<Storage>,live:Arc<Live>)->Arc<Motion>{
         // A clip cut off when CamViewer was closed cannot be played.
-        for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        for e in std::fs::read_dir(storage.current()).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if (name.starts_with("motion_") || name.starts_with("rec_")) && name.ends_with(PART) { let _ = std::fs::remove_file(e.path()); }
+            if name.strip_suffix(PART).is_some_and(|stem|crate::app::clip_name(&format!("{stem}.mp4"))) { let _ = std::fs::remove_file(e.path()); }
         }
-        let me = Arc::new(Motion { status: Default::default(), quiet: Mutex::new(Instant::now()), view: Default::default(), folder });
+        Self::worker(storage,live)
+    }
+    pub fn worker(storage:Arc<Storage>,live:Arc<Live>)->Arc<Motion> {
+        let me = Arc::new(Motion { ended:AtomicBool::new(false),heat:Mutex::new(vec![0;analytics::COLS*analytics::ROWS]),status: Default::default(), quiet: Mutex::new(Instant::now()), view: Default::default(), storage });
         let watcher = me.clone();
-        std::thread::spawn(move || loop {
+        std::thread::spawn(move || while !watcher.ended.load(Ordering::Relaxed) {
             if !watcher.wanted() { std::thread::sleep(Duration::from_millis(500)); continue }
             if let Some((params, epoch)) = live.open(Duration::from_secs(1)) {
                 let result = watcher.watch(&live, params, epoch);
                 watcher.view.lock().unwrap().people.clear();
                 if let Err(e) = result {
-                    watcher.status.lock().unwrap().error = format!("Motion detection: {e}");
+                    { let mut status=watcher.status.lock().unwrap();status.saving=false; status.error=format!("Motion detection: {e}"); }
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
         });
         me
     }
-    fn wanted(&self) -> bool { let s = self.status.lock().unwrap(); s.on || s.siren || s.highlight }
+    pub fn shutdown(&self) { self.ended.store(true,Ordering::Relaxed) }
+    pub fn wait_for_clip(&self) {
+        for _ in 0..30 {
+            if !self.status.lock().unwrap().saving {break}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    pub fn heat(&self)->Vec<u32> { self.heat.lock().unwrap().clone() }
+    pub fn clear_heat(&self) { self.heat.lock().unwrap().fill(0) }
+    fn wanted(&self) -> bool { let s = self.status.lock().unwrap(); !self.ended.load(Ordering::Relaxed) && (s.on || s.siren || s.highlight || s.options.active()) }
     /// The people in view right now.
     pub fn people(&self) -> Vec<Shown> {
         let v = self.view.lock().unwrap();
@@ -107,7 +126,7 @@ impl Motion {
     /// Was a person in view this recently?
     pub fn someone(&self, within: Duration) -> bool { self.view.lock().unwrap().last.is_some_and(|t| t.elapsed() < within) }
     /// Another camera is coming into view: whoever was seen is not there, nor is what is still being looked at.
-    pub fn forget(&self) { *self.view.lock().unwrap() = View { blind: Some(Instant::now() + Duration::from_secs(2)), ..Default::default() } }
+    pub fn forget(&self) { self.clear_heat(); *self.view.lock().unwrap() = View { blind: Some(Instant::now() + Duration::from_secs(2)), ..Default::default() } }
     /// The camera itself is about to move.
     pub fn ignore(&self, seconds: u64) { *self.quiet.lock().unwrap() = Instant::now() + Duration::from_secs(seconds) }
 
@@ -115,14 +134,21 @@ impl Motion {
         let mut decoder = crate::decode::Decoder::new(params.width, params.height, params.is_h265())?;
         // The keen one also notices small movements, for the lookout to judge.
         let (mut watcher, mut keen, mut clip, mut seq): (Watcher, Watcher, Option<Clip>, _) = Default::default();
-        let mut followed = false;
+        let (mut known, mut scene): (Vec<[f32; 4]>, _) = (vec![], Scene::default());
+        let mut rules=Rules::default();
+        let mut settings=Options::default();
+        let first_camera=self.status.lock().unwrap().suffix.clone();
         let mut sampled = Instant::now();
         let mut lookout: Option<Lookout> = None;
         while self.wanted() {
             let s = self.status.lock().unwrap().clone();
-            let (on, people, stay) = (s.on, s.people, s.siren || s.highlight);
-            let look = (on && people) || stay;
-            if look != lookout.is_some() { lookout = look.then(Lookout::new); followed = false; self.view.lock().unwrap().people.clear() }
+            if s.suffix!=first_camera {break}
+            let o=&s.options;
+            if *o!=settings {rules=Rules::default();settings=o.clone();}
+            let on=s.on || o.monitor || o.rules();
+            let stay=s.siren || s.highlight || o.active();
+            let look=(s.on && s.people) || stay;
+            if look != lookout.is_some() { lookout = look.then(Lookout::new); known.clear(); scene = Scene::default(); self.view.lock().unwrap().people.clear() }
             if !on { self.finish(&mut clip)? }
             let Some(frames) = live.next(seq, epoch, Duration::from_secs(3)) else { break };
             if frames.is_empty() { break }            // the stream stalled
@@ -130,32 +156,84 @@ impl Motion {
                 let skipped = seq.is_some_and(|s| frame.seq != s + 1);
                 seq = Some(frame.seq);
                 if skipped { self.finish(&mut clip)? }
-                if let Some(c) = &mut clip { c.writer.add(&frame.data, frame.duration, frame.key).map_err(|e| e.to_string())? }
-                let want = if sampled.elapsed() < SAMPLE { Want::Nothing } else if look { Want::Whole } else { Want::Small };
+                if let Some(c) = &mut clip { c.writer.frame(&frame).map_err(|e| e.to_string())? }
+                let want = if sampled.elapsed() < SAMPLE { Want::Nothing } else { Want::Whole };
                 let mut seen = false;
+                let mut tags=Tags::new();
+                let mut best=None;
+                let mut count=0;
                 if let Some(view) = decoder.decode(&annexb(&params, &frame), frame.time, want)? {
                     sampled = Instant::now();
                     let quiet = Instant::now() < *self.quiet.lock().unwrap();
-                    if let (Some(l), Some(picture)) = (&lookout, view.whole) {
-                        let movement = keen.moved(view.small.clone(), view.columns, quiet, clip.is_some(), true);
-                        if movement || (stay && followed) { l.look(Look { picture, changed: keen.changed.clone(), movement }) }
+                    seen = watcher.moved(view.small.clone(), view.columns, quiet, clip.is_some(), false);
+                    // A general motion clip can start before the detector replies. Give
+                    // it a sharp moving frame until a recognized subject scores higher.
+                    if seen && s.on && !s.people && clip.as_ref().is_none_or(|c| c.best.as_ref().is_none_or(|p|p.score<0.55)) {
+                        let n=watcher.changed.blocks.iter().filter(|b|**b).count();
+                        let score=(n as f32/view.small.len().max(1) as f32).min(0.3);
+                        best=view.whole.as_ref().and_then(|p|Preview::from(p,score));
                     }
-                    seen = watcher.moved(view.small, view.columns, quiet, clip.is_some(), false);
+                    if let (Some(l), Some(picture)) = (&lookout, view.whole) {
+                        let fresh = scene.new_in(&view.small, view.columns, quiet, &known);
+                        let movement = keen.moved(view.small.clone(), view.columns, quiet, clip.is_some(), true);
+                        if quiet { rules=Rules::default(); known.clear(); }
+                        if !quiet && o.abandoned && rules.left_behind(o,&fresh,&keen.changed,Instant::now()) {
+                            tags.insert("Left object".into());
+                            best=Preview::from(&picture,0.6);
+                        }
+                        if !quiet && (movement || (stay && !known.is_empty())) { l.look(Look { picture, changed: keen.changed.clone(), fresh, movement }) }
+                    }
                 }
                 // Only a person counts then, not the movement itself.
-                if people { seen = false }
+                seen &= s.on && !s.people;
                 if let Some(sight) = lookout.as_ref().map(Lookout::seen).transpose()?.flatten() {
-                    seen |= people && sight.moving;
-                    followed = !sight.people.is_empty();
+                    if Instant::now()<*self.quiet.lock().unwrap() {self.finish(&mut clip)?;continue}
+                    count=sight.people.len();
+                    if sight.moving && ((s.on && s.people) || o.monitor) {seen=true}
+                    let mut score=0f32;
+                    for &(kind,p) in &sight.objects {
+                        if (kind=="Vehicle" && o.vehicles) || (kind=="Animal" && o.animals) {
+                            tags.insert(kind.into());score=score.max(p.score);
+                        }
+                    }
+                    known = sight.people.iter().map(|t| t.area).collect();
                     let (w, h) = (params.width as f32, params.height as f32);
                     let mut v = self.view.lock().unwrap();
                     if v.blind.is_none_or(|t| Instant::now() > t) {
-                        if followed { v.last = Some(Instant::now()) }
+                        if !known.is_empty() { v.last = Some(Instant::now()) }
                         v.people = sight.people.iter().map(|t| (t.number, [t.area[0] / w, t.area[1] / h, t.area[2] / w, t.area[3] / h].map(|v| v.clamp(0., 1.)))).collect();
+                        rules.track(o,&v.people,Instant::now(),&mut tags);
+                        for &(_, [l,t,r,b]) in &v.people {
+                            score=score.max(0.8+((r-l)*(b-t)).max(0.).sqrt());
+                            if o.heat && sight.moving {
+                                let mut heat=self.heat.lock().unwrap();
+                                let slot=&mut heat[analytics::cell((l+r)*0.5,b)];
+                                *slot=slot.saturating_add(1);
+                            }
+                        }
+                    }
+                    drop(v);
+                    if score>0. && on && (seen || !tags.is_empty() || clip.is_some()) {
+                        best=Preview::from(&sight.picture,score);
                     }
                 }
-                if seen && on {
-                    match &mut clip { Some(c) => c.moved = Instant::now(), None => clip = self.begin(live, &params, frame.seq)? }
+                let trigger=(seen || !tags.is_empty()) && on;
+                if count>0 {tags.insert("Person".into());}
+                if trigger {
+                    if tags.is_empty() {tags.insert("Motion".into());}
+                    if let Some(c)=&mut clip { c.moved=Instant::now() }
+                    else {
+                        clip=self.begin(live,&params,frame.seq)?;
+                        if clip.is_some() { crate::alerts::tell(&s.camera,&tags,best.as_ref()); }
+                    }
+                }
+                if let Some(c)=&mut clip {
+                    if tags.iter().any(|k| !c.tags.contains(k) && k!="Motion") && !c.tags.is_empty() {
+                        crate::alerts::tell(&s.camera,&tags,best.as_ref());
+                    }
+                    c.tags.extend(tags);
+                    c.count=c.count.max(count);
+                    if let Some(p)=best { if c.best.as_ref().is_none_or(|q|q.score<p.score) {c.best=Some(p)} }
                 }
                 if clip.as_ref().is_some_and(|c| c.moved.elapsed() > AFTER || c.began.elapsed() > LONGEST) { self.finish(&mut clip)? }
             }
@@ -164,33 +242,50 @@ impl Motion {
     }
     /// Start a clip a little before the movement, at a picture that stands alone.
     fn begin(&self, live: &Live, params: &Params, until: u64) -> Result<Option<Clip>, String> {
-        std::fs::create_dir_all(&self.folder).map_err(|e| e.to_string())?;
-        if crate::decode::free_space(&self.folder) < SPARE {
+        let folder=match self.storage.writable(){
+            Ok(p)=>p,
+            Err(e)=>{self.status.lock().unwrap().error=e.text;return Ok(None)}
+        };
+        if crate::decode::free_space(&folder) < SPARE {
             self.status.lock().unwrap().error = "Motion clips paused: this device's storage is almost full.".into();
             return Ok(None);
         }
         let before: Vec<Arc<Frame>> = live.state().recent.iter().filter(|f| f.seq <= until).cloned().collect();
-        if before.last().map(|f| f.seq) != Some(until) { return Ok(None) }
+        if self.ended.load(Ordering::Relaxed) || before.last().map(|f| f.seq) != Some(until) { return Ok(None) }
         let mut status = self.status.lock().unwrap();
-        let mut writer = Writer::new(&self.folder, &clip_name("motion", &status.suffix), params.clone()).map_err(|e| e.to_string())?;
-        for f in before { writer.add(&f.data, f.duration, f.key).map_err(|e| e.to_string())? }
+        let mut writer = match Writer::new(&folder, &clip_name("motion", &status.suffix), params.clone()) {
+            Ok(w)=>w,
+            Err(e)=>{status.error=format!("Cannot start a motion recording: {e}");return Ok(None)}
+        };
+        for f in before { writer.frame(&f).map_err(|e| e.to_string())? }
         status.saving = true;
         status.error.clear();
-        Ok(Some(Clip { writer, began: Instant::now(), moved: Instant::now() }))
+        Ok(Some(Clip { best:None,tags:Tags::new(),count:0,writer, began: Instant::now(), moved: Instant::now() }))
     }
     fn finish(&self, clip: &mut Option<Clip>) -> Result<(), String> {
         let Some(c) = clip.take() else { return Ok(()) };
+        let data=serde_json::json!({"tags":c.tags,"count":c.count,"seconds":c.writer.seconds()});
         let done = c.writer.finish();
+        if let Ok(path)=&done {
+            let _=std::fs::write(path.with_extension("json"),data.to_string());
+            if let (Some(p),Some(name))=(c.best,path.file_name().and_then(|n|n.to_str())) {
+                let folder=path.parent().unwrap().join("thumbs");
+                let _=std::fs::create_dir_all(&folder);
+                let _=std::fs::write(folder.join(format!("{name}.jpg")),p.jpeg);
+            }
+        }
         let mut status = self.status.lock().unwrap();
         status.saving = false;
-        done.map_err(|e| e.to_string())?;
+        let path=done.map_err(|e| e.to_string())?;
         status.saved += 1;
         drop(status);
-        prune(&self.folder, LIMIT);
+        prune(path.parent().unwrap(), LIMIT);
         Ok(())
     }
 }
+pub static FILES:Mutex<()>=Mutex::new(());
 fn prune(folder: &Path, limit: u64) {
+    let _lock=FILES.lock().unwrap();
     let mut clips: Vec<(String, u64)> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|e| {
         let name = e.file_name().into_string().ok()?;
         let info = std::fs::symlink_metadata(e.path()).ok()?;
@@ -201,7 +296,13 @@ fn prune(folder: &Path, limit: u64) {
     clips.pop();
     for (name, size) in clips {
         if total <= limit { break }
-        if std::fs::remove_file(folder.join(name)).is_ok() { total -= size }
+        let path=folder.join(&name);
+        if path.with_extension("keep").exists() {continue}
+        if std::fs::remove_file(&path).is_ok() {
+            total-=size;
+            let _=std::fs::remove_file(path.with_extension("json"));
+            let _=std::fs::remove_file(folder.join("thumbs").join(format!("{name}.jpg")));
+        }
     }
 }
 
@@ -258,6 +359,21 @@ mod tests {
         let luma: Vec<u8> = (0..16 * 24).map(|i| if i % 24 < 8 { 10 } else { 90 }).collect();
         assert_eq!(shrink(&luma, 16, 16, 24), vec![10, 90, 10, 90]);
         assert!(shrink(&luma[..100], 16, 16, 24).is_empty());
+    }
+    #[test]
+    fn protection_survives_cleanup() {
+        let dir=std::env::temp_dir().join(format!("camviewer-{}",crate::util::hex(&crate::util::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files=[1,2,3].map(|day|dir.join(format!("motion_2026-01-0{day}_00-00-00_000000.mp4")));
+        for f in &files {std::fs::write(f,[0;100]).unwrap();}
+        let keep=files[0].with_extension("keep");
+        std::fs::write(&keep,[]).unwrap();
+        prune(&dir,100);
+        assert!(files[0].is_file() && files[2].is_file() && !files[1].exists());
+        std::fs::remove_file(&keep).unwrap();
+        prune(&dir,100);
+        assert!(!files[0].exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn oldest_motion_clips_go_first() {
