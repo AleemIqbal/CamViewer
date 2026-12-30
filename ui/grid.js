@@ -176,6 +176,7 @@ async function openCamera(camera,node) {
   finally { node.disabled = false; }
 }
 
+window.openCameraFromHealth = openCamera;
 function show({cameras:list,twice}) {
   tiles.forEach(t => t.drop());
   tiles = list.map(tile);

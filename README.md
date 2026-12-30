@@ -6,7 +6,7 @@
 
 ## Features
 
-Local viewing · People detection · PC pairing · SD card and V380 cloud playback · Camera grid
+Local viewing · People and animal labels · Parking protection · Camera health · PC pairing · SD card and V380 cloud playback · Camera grid
 
 ## Screenshots
 
@@ -17,6 +17,10 @@ Local viewing · People detection · PC pairing · SD card and V380 cloud playba
 **Playback**
 
 ![CamViewer playback on Windows](assets/camviewer-playback.png)
+
+**Camera health with simulated streams**
+
+![CamViewer showing live bitrate, recording status and camera uptime](assets/camviewer-health.png)
 
 ## How it works
 
@@ -45,6 +49,14 @@ V380's own routes play H.264 and H.265 (`src/mp4.rs`) without re-encoding; over 
 
 Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Choose **Edit layout** to drag cameras or resize them from a corner. Layouts are saved separately for narrow and wide screens. With the keyboard, use arrows to reorder tiles and Shift + arrows to resize them.
 
+### Playback sound
+
+Open **Playback** and select a recording. Use the speaker button next to the playback volume slider to mute or restore sound. Drag the slider from 0% to 100%, or focus it and use the arrow keys. The app remembers the level and mute setting for this player, including when **Auto-next** starts another clip. This works with audio tracks in device, Home PC, SD card and cloud recordings. Playback volume leaves the saved files, live audio and camera speaker unchanged.
+
+![Playback volume and speaker control beside the playback speed selector](assets/playback-audio.png)
+
+With the integration test tools below installed, run `PLAYBACK_AUDIO_TEST=1 node test_features.cjs` to check the player with a generated audio track and simulated recording sources.
+
 ### Recording location and custom sirens
 
 CamViewer remembers **Local volume** on this device across camera switches and app restarts, including 0% for mute. It starts at 65% on a new installation. This slider controls **Listen** and **Local test**. To change the camera speaker itself, open **Settings → Sound → Speaker volume** on a supported camera.
@@ -62,6 +74,37 @@ Open **Settings → Siren** for the current camera. **Camera default** uses its 
 Use **Record voice**, allow microphone access, record 0.5 to 15 seconds, then press **Stop recording**. Preview, name and save the recording. Select it from the list to use it. Saved voice recordings stay in the local app's sirens folder and are available to other cameras on this device. Switch any camera using a recording to a different siren before deleting it.
 
 Custom alarms repeat over the Speak channel. A compatible two-way camera and a running CamViewer connection are required. The live Siren button still stops a manual alarm, which otherwise ends after 30 seconds. The automatic person alarm follows person detection until you stop it or the person leaves view.
+
+### Automatic picture-in-picture
+
+Enable **Settings → App → Automatic picture-in-picture**. This uses the existing “Picture-in-picture on minimize” preference and is off by default.
+
+On Windows, leave **Live** open and bring another app over the viewer. The camera glides into its saved position and size over 220 ms while the new app keeps focus. Turning off animation effects in Windows skips the glide. A window beside CamViewer or on another monitor won't trigger it. Minimizing CamViewer also opens the small window. To return, click **Full app**, double-click the picture, or press **Esc** with the small window focused.
+
+On Android, allow picture-in-picture for CamViewer in system settings, then switch apps or go Home from **Live**. CamViewer gives Android the location of the video to start the transition. Use the phone's expand control to return.
+
+Automatic picture-in-picture pauses during instant replay, on other pages and while a dialog is open. You can still start the small window manually with the automatic setting off.
+
+Run `cargo test --bin CamViewer` on Windows to check overlap, timing, focus and window size. With the browser tools below installed, `node test_pip.cjs` checks both platform bridges and the setting with simulated native callbacks. The loopback test in `test_features.cjs` checks that resizing preserves live playback.
+
+### Camera health
+
+Open **Health** to see live, connecting, stalled, offline and idle cameras. The dashboard reads current streams every two seconds. It leaves idle cameras disconnected. Select the arrow on a camera to open Live. Use **Needs attention** to find recording errors, lost connections and stalled streams. A stall means no new video frame has arrived for at least five seconds. Uptime and the last unexpected drop refer to this app's stream session. Switching cameras or restarting the app can reset these readings.
+
+The graph shows measured video data received each second over the last minute. Gaps mean there were no samples. Per-camera bitrate averages up to five recent seconds. **24-hour estimate** projects the combined live video rate over a day, excluding audio and file overhead. For example, a steady 2 Mbps stream uses about 21.6 GB per day. The estimate does not start a recording. The app currently saves manual recordings and event clips on the PC. A camera's SD card settings are separate.
+
+### Labels, heatmap and parking
+
+On Windows open **Live → AI**. On Android open **Live → Controls → AI**. Choose **Person & animal labels** to identify moving subjects on the live video. This does not enable recording, change snapshots or sound the siren. **Highlight people** controls the person boxes separately.
+
+Turn on **Activity heatmap**, then leave the live picture open while someone moves in view. Cooler colors mark fewer detections, warmer colors mark more. The heatmap is relative to the busiest area in the current session. It is hidden in instant replay. Use **Clear heatmap** to start over. Switching cameras also clears it.
+
+1. Choose **Motorcycle & car theft detection** on a fixed camera. Turn off patrol and automatic camera movement. Drag the box or its corners around one parking space in the unzoomed preview. Keyboard users can move the box with arrows and resize it with Shift plus arrows.
+2. Let the app confirm a stationary car or motorcycle. If a cover hides the vehicle, choose **Save parked view** with the vehicle in place. This stores a 16 × 12 brightness pattern for that zone in the local settings and compares future views with it. Moving the box, turning off protection or selecting **Use vehicle detection** clears the reference.
+3. Wait for **Armed**. Set **Missing for (seconds)** between 3 and 20. When the vehicle leaves its position or the saved view changes for that long, the app saves a protected clip under **Events → Possible theft**. Up to 20 MB of compressed video is buffered per armed camera to help capture the departure. Review and unprotect old clips to reclaim space. The detector can rearm once a parked vehicle or the saved view is confirmed again.
+4. Turn on **Background alerts** for notifications on the device doing the monitoring. Select **Monitor this camera** for continued monitoring while viewing other cameras on Local Network or PC Pair. Keep CamViewer running. Changing streams or reconnecting requires a fresh confirmation. A blocked view, lighting changes and legitimate departures can trigger alerts. A missed detection or a gap in coverage can hide a departure. The rule cannot establish theft or identify the owner. It does not activate the siren.
+
+Use `HEALTH_TEST=1 node test_features.cjs` in the integration setup below to check the dashboard, labels, heatmap controls and a simulated change to a saved parking view. The test checks the protected event and decodes its video with FFmpeg.
 
 ### AI, recording and playback
 

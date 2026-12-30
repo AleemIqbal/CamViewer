@@ -209,7 +209,9 @@ impl Finder {
                     if class==0 { found.push(p) }
                     else if score>=0.55 {
                         match class {
-                            1..=3 | 5..=8 => others.push(("Vehicle",p)),
+                            2 => others.push(("Car",p)),
+                            3 => others.push(("Motorcycle",p)),
+                            1 | 5..=8 => others.push(("Vehicle",p)),
                             14..=23 => others.push(("Animal",p)),
                             _ => {}
                         }
@@ -219,7 +221,31 @@ impl Finder {
             offset += grid * grid;
         }
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Several output cells often describe the same animal or vehicle.
+        others.sort_by(|a,b| b.1.score.total_cmp(&a.1.score));
+        let mut kept = Vec::new();
+        others.retain(|(_,p)| {
+            if kept.len() >= 48 || kept.iter().any(|a| shared(a,&p.area)>0.45) { return false }
+            kept.push(p.area);
+            true
+        });
         Ok(found)
+    }
+    // Use a separate crop so a stationary vehicle remains visible even when
+    // the motion detector is following someone elsewhere in the picture.
+    fn parked(&self, picture:&Picture, zone:[f32;4]) -> Result<Vec<crate::parking::Vehicle>,String> {
+        let (w,h)=(picture.width as f32,picture.height as f32);
+        let [l,t,r,b]=zone;
+        let side=(((r-l)*w).max((b-t)*h)*1.35).ceil() as usize;
+        let side=side.min(picture.width.max(picture.height)).max(1);
+        let left=(((l+r)*w/2.) as usize).saturating_sub(side/2).min(picture.width.saturating_sub(side));
+        let top=(((t+b)*h/2.) as usize).saturating_sub(side/2).min(picture.height.saturating_sub(side));
+        let mut objects=vec![];
+        self.classify(picture,(left,top,side),&mut objects)?;
+        Ok(objects.into_iter().filter(|(k,_)| matches!(*k,"Car"|"Motorcycle")).map(|(kind,p)|{
+            let [x,y,u,v]=p.area;
+            crate::parking::Vehicle {kind,area:[x/w,y/h,u/w,v/h].map(|v|v.clamp(0.,1.))}
+        }).filter(|car|car.inside(zone)).collect())
     }
 }
 
@@ -285,24 +311,35 @@ fn close(a: &[f32; 4], b: &[f32; 4]) -> bool {
 /// What to look at: the picture, what changed in it, and whether that counts as movement.
 pub struct Look { pub picture: Picture, pub changed: Changed, pub fresh: Changed, pub movement: bool }
 /// What one look gave.
-pub struct Sight { pub moving: bool, pub people: Vec<Track>, pub objects: Vec<(&'static str,Person)>, pub picture:Picture }
+pub struct Sight { pub moving: bool, pub people: Vec<Track>, pub objects: Vec<(&'static str,Person)>, pub picture:Picture,
+    pub(crate) parked: Option<([f32;4],Vec<crate::parking::Vehicle>)> }
 /// Looks on its own thread, so that a slow phone does not fall behind the video. One picture at a time.
-pub struct Lookout { ask: SyncSender<Look>, answers: Receiver<Result<Sight, String>> }
+pub struct Lookout { ask: SyncSender<(Look,Option<[f32;4]>,bool)>, answers: Receiver<Result<Sight, String>> }
 impl Lookout {
     pub fn new() -> Lookout {
-        let (ask, jobs) = std::sync::mpsc::sync_channel::<Look>(0);
+        let (ask, jobs) = std::sync::mpsc::sync_channel::<(Look,Option<[f32;4]>,bool)>(0);
         let (tell, answers) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut eyes = match Eyes::new() { Ok(e) => e, Err(e) => { let _ = tell.send(Err(e)); return } };
-            for look in jobs {
-                let answer = eyes.follow(&look, Instant::now()).map(|moving| Sight { moving, people: eyes.crowd.people(), objects:std::mem::take(&mut eyes.objects),picture:look.picture });
+            for (look,zone,manual) in jobs {
+                let answer = (|| {
+                    let parked = match zone {
+                        Some(z) if manual => Some((z,vec![])),
+                        Some(z) => Some((z,eyes.quick.parked(&look.picture,z)?)),
+                        None => None,
+                    };
+                    let moving = if look.movement || !eyes.crowd.tracks.is_empty() {
+                        eyes.follow(&look, Instant::now())?
+                    } else { false };
+                    Ok(Sight { moving, parked, people: eyes.crowd.people(), objects:std::mem::take(&mut eyes.objects),picture:look.picture })
+                })();
                 if tell.send(answer).is_err() { return }
             }
         });
         Lookout { ask, answers }
     }
     /// Skipped while the last picture is still being looked at.
-    pub fn look(&self, look: Look) { let _ = self.ask.try_send(look); }
+    pub fn look(&self, look: Look, zone:Option<[f32;4]>, manual:bool) -> bool { self.ask.try_send((look,zone,manual)).is_ok() }
     /// What was seen since the last call.
     pub fn seen(&self) -> Result<Option<Sight>, String> {
         let mut last: Option<Sight> = None;
@@ -362,8 +399,14 @@ mod tests {
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].area, [392., 408., 400., 416.]);
         assert_eq!(objects.len(), 2);
-        assert_eq!((objects[0].0, objects[0].1.area), ("Vehicle", [336., 400., 352., 416.]));
+        assert_eq!((objects[0].0, objects[0].1.area), ("Car", [336., 400., 352., 416.]));
         assert_eq!((objects[1].0, objects[1].1.area), ("Animal", [384., 384., 416., 416.]));
+        let mut parked=vec![];
+        let row=52 * 52 + 25 * 26 + 21;
+        out[[0,row,7]]=0.;
+        out[[0,row,8]]=0.93;
+        Finder::detections(&out,(0,0,SIDE),&mut parked).unwrap();
+        assert_eq!(parked[0].0,"Motorcycle");
     }
     fn changed(from: (usize, usize), to: (usize, usize)) -> Changed {
         Changed { blocks: (0..160 * 90).map(|i| (from.0..to.0).contains(&(i % 160)) && (from.1..to.1).contains(&(i / 160))).collect(), columns: 160 }

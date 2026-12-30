@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,7 +27,8 @@ public class MainActivity extends Activity {
     static final String OPEN = "com.camviewer.app.OPEN_";      // the widget's shortcuts
     private static final int MICROPHONE = 1;
     private String wanted, code;
-    private boolean loaded, shown;
+    private boolean loaded, shown, pipAvailable, systemAutoPip;
+    private Rect pipSource, appliedSource;
     private FrameLayout root;
     private WebView web;
     private View full;
@@ -66,7 +68,7 @@ public class MainActivity extends Activity {
         final String home = address.substring(0, address.indexOf("/?") + 1);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return !r.getUrl().toString().startsWith(home); }
-            @Override public void onPageFinished(WebView v, String url) { loaded = true; go(); }
+            @Override public void onPageFinished(WebView v, String url) { loaded = true; go(); updateAutoPip(); }
             @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) { recreate(); return true; }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -85,6 +87,7 @@ public class MainActivity extends Activity {
                 root.addView(v, new FrameLayout.LayoutParams(-1, -1));
                 web.setVisibility(View.INVISIBLE);
                 root.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                updateAutoPip();
             }
             @Override public void onHideCustomView() { leaveFull(); }
         });
@@ -130,6 +133,7 @@ public class MainActivity extends Activity {
         MonitorService.visible=started && !on;
         Engine.active(MonitorService.visible || MonitorService.running());
         if (!on) go();
+        updateAutoPip();
     }
     private void unlock() {
         // The user has removed the phone's screen lock since: there is nothing left to check against.
@@ -140,6 +144,7 @@ public class MainActivity extends Activity {
     private void check(String title, Runnable yes, java.util.function.Consumer<String> no) {
         if (checking) return;
         checking = true;
+        updateAutoPip();
         passed = yes;
         refused = no;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -165,6 +170,7 @@ public class MainActivity extends Activity {
         if (ok) yes.run(); else no.accept(why.isEmpty() ? "Not unlocked." : why);
         // The user left while being asked.
         if (!ok && !started && locks()) lock(true);
+        updateAutoPip();
     }
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
@@ -179,15 +185,43 @@ public class MainActivity extends Activity {
                 && u.getLastPathSegment().matches("[A-Z2-7]{60,80}")) code = u.getLastPathSegment();
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); want(i); }
-    @Override protected void onResume() { super.onResume(); shown = true; if (ask) { ask = false; unlock(); } go(); }
+    @Override protected void onResume() { super.onResume(); shown = true; if (ask) { ask = false; unlock(); } go(); updateAutoPip(); }
     @Override protected void onPause() { shown = false; super.onPause(); }
+    private boolean mayFloat() {
+        return loaded && started && pipAvailable && !locked && !checking && !isFinishing() && !isDestroyed()
+            && getPreferences(MODE_PRIVATE).getBoolean("auto_pip", false);
+    }
+    private Rect sourceArea() {
+        return full == null ? pipSource : new Rect(0, 0, root.getWidth(), root.getHeight());
+    }
+    private PictureInPictureParams pipParams(boolean auto) {
+        PictureInPictureParams.Builder params = new PictureInPictureParams.Builder()
+            .setAspectRatio(new Rational(16, 9));
+        Rect area = sourceArea();
+        if (area != null && !area.isEmpty()) params.setSourceRectHint(area);
+        if (Build.VERSION.SDK_INT >= 31) params.setAutoEnterEnabled(auto).setSeamlessResizeEnabled(true);
+        return params.build();
+    }
+    // Android 12+ can start PiP as part of the app switch gesture itself.
+    private void updateAutoPip() {
+        if (Build.VERSION.SDK_INT < 31 || !loaded || isDestroyed()) return;
+        boolean on = mayFloat();
+        if (systemAutoPip == on && (!on || java.util.Objects.equals(appliedSource,sourceArea()))) return;
+        if (!new Phone().canPip()) return;
+        try {
+            setPictureInPictureParams(pipParams(on));
+            systemAutoPip = on;
+            appliedSource = sourceArea();
+        } catch (IllegalStateException | IllegalArgumentException ignored) {
+            systemAutoPip = false;
+        }
+    }
     @Override protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (!loaded || !shown || locked || checking || isFinishing() || isInPictureInPictureMode()) return;
+        if (systemAutoPip || !shown || !mayFloat() || isInPictureInPictureMode()) return;
         Phone phone = new Phone();
         if (phone.canPip() && phone.autoPip()) {
             leaveFull();
-            showPip(true);
             phone.pip();
         }
     }
@@ -228,6 +262,24 @@ public class MainActivity extends Activity {
         @JavascriptInterface public boolean autoPip() { return getPreferences(MODE_PRIVATE).getBoolean("auto_pip", false); }
         @JavascriptInterface public void setAutoPip(boolean on) {
             getPreferences(MODE_PRIVATE).edit().putBoolean("auto_pip", on).apply();
+            runOnUiThread(MainActivity.this::updateAutoPip);
+        }
+        @JavascriptInterface public void pipAvailable(boolean ready) {
+            runOnUiThread(() -> { pipAvailable = ready; updateAutoPip(); });
+        }
+        @JavascriptInterface public void pipSource(float left, float top, float right, float bottom) {
+            runOnUiThread(() -> {
+                if (isDestroyed() || isInPictureInPictureMode() || full != null) return;
+                int[] pos = new int[2];
+                web.getLocationInWindow(pos);
+                int w = web.getWidth(), h = web.getHeight();
+                Rect area = new Rect(Math.round(left*w), Math.round(top*h), Math.round(right*w), Math.round(bottom*h));
+                if (w<=0 || h<=0) return;
+                if (!area.intersect(0, 0, w, h) || area.width()<2 || area.height()<2) area.set(0,0,w,h);
+                area.offset(pos[0],pos[1]);
+                pipSource = area;
+                updateAutoPip();
+            });
         }
         @JavascriptInterface public boolean canLock() { return true; }
         @JavascriptInterface public boolean locks() { return MainActivity.this.locks(); }
@@ -252,8 +304,8 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void pip() {
             runOnUiThread(() -> {
                 boolean done = false;
-                try { done = enterPictureInPictureMode(new PictureInPictureParams.Builder().setAspectRatio(new Rational(16, 9)).build()); }
-                catch (IllegalStateException e) { /* turned off for this app in the phone's settings */ }
+                try { done = enterPictureInPictureMode(pipParams(mayFloat())); }
+                catch (IllegalStateException | IllegalArgumentException e) { /* unavailable for this activity */ }
                 if (done) return;
                 showPip(false);
                 Toast.makeText(MainActivity.this, "Allow picture-in-picture for CamViewer in your phone's settings.", Toast.LENGTH_LONG).show();
@@ -261,7 +313,11 @@ public class MainActivity extends Activity {
         }
     }
     private void showPip(boolean on) { web.evaluateJavascript("window.phonePip?.(" + on + ")", null); }
-    @Override public void onPictureInPictureModeChanged(boolean on, Configuration c) { super.onPictureInPictureModeChanged(on, c); showPip(on); }
+    @Override public void onPictureInPictureModeChanged(boolean on, Configuration c) {
+        super.onPictureInPictureModeChanged(on, c);
+        if (on) leaveFull();
+        showPip(on);
+    }
     private void leaveFull() {
         if (full == null) return;
         root.removeView(full);
@@ -269,6 +325,7 @@ public class MainActivity extends Activity {
         web.setVisibility(View.VISIBLE);
         root.setSystemUiVisibility(0);
         fullDone.onCustomViewHidden();
+        if (!isInPictureInPictureMode()) updateAutoPip();
     }
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
         if (code==3) { background(results.length>0 && results[0]==PackageManager.PERMISSION_GRANTED); return; }

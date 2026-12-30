@@ -51,6 +51,84 @@ window.cameraExtras=audioOnly=>{
   return box;
 };
 let lastId="",request=0;
+function parkingStatus(text){
+  const label=$("#parkingStatus");
+  if(!label)return;
+  label.textContent=text;
+  label.classList.toggle("armed",text.startsWith("Armed"));
+}
+function parkingEditor(initial,saveZone){
+  const canvas=make("canvas",{id:"zoneEditor",width:640,height:360,tabIndex:0});
+  canvas.setAttribute("aria-label","Parking zone. Use arrows to move or Shift and arrows to resize.");
+  const ctx=canvas.getContext("2d"),clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
+  let zone=initial.slice(),start=null,saved=zone.slice(),busy=false;
+  function paint(){
+    const w=canvas.width,h=canvas.height;
+    ctx.fillStyle="#10171d";ctx.fillRect(0,0,w,h);
+    if(img.readyState>=2 && !window.replaying)ctx.drawImage(img,0,0,w,h);
+    else {
+      ctx.fillStyle="#fff";ctx.font="26px sans-serif";ctx.textAlign="center";
+      ctx.fillText("Return to live video to set the zone",w/2,h/2);
+    }
+    const [l,t,r,b]=zone.map((n,i)=>n*(i%2?h:w));
+    ctx.fillStyle="#060c1288";ctx.beginPath();ctx.rect(0,0,w,h);ctx.rect(l,t,r-l,b-t);ctx.fill("evenodd");
+    ctx.strokeStyle="#ffba59";ctx.lineWidth=4;ctx.strokeRect(l,t,r-l,b-t);
+    ctx.fillStyle="#ffba59";
+    for(const x of [l,r])for(const y of [t,b]){ctx.beginPath();ctx.arc(x,y,9,0,Math.PI*2);ctx.fill()}
+  }
+  const point=e=>{
+    const rect=canvas.getBoundingClientRect();
+    return [clamp((e.clientX-rect.left)/rect.width),clamp((e.clientY-rect.top)/rect.height)];
+  };
+  function move(dx,dy){
+    const [l,t,r,b]=saved;
+    dx=clamp(dx,-l,1-r);dy=clamp(dy,-t,1-b);
+    zone=[l+dx,t+dy,r+dx,b+dy];paint();
+  }
+  async function commit(){
+    busy=true;
+    try{await saveZone(zone.slice());saved=zone.slice();parkingStatus("Checking new zone…")}
+    catch(e){zone=saved.slice();paint();toast(e.message)}
+    finally{busy=false}
+  }
+  canvas.onpointerdown=e=>{
+    if(start||busy||window.replaying||!hasFrame)return;
+    const [x,y]=point(e),[l,t,r,b]=saved;
+    const a=Math.abs(x-l)<Math.abs(x-r)?0:2,c=Math.abs(y-t)<Math.abs(y-b)?1:3;
+    const corner=Math.abs(x-saved[a])<.065 && Math.abs(y-saved[c])<.1;
+    start={x,y,a,c,corner,inside:x>=l&&x<=r&&y>=t&&y<=b};
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove=e=>{
+    if(!start||!canvas.hasPointerCapture(e.pointerId))return;
+    const [x,y]=point(e),{a,c}=start;
+    if(start.corner){
+      zone[a]=a===0?Math.min(x,saved[2]-.08):Math.max(x,saved[0]+.08);
+      zone[c]=c===1?Math.min(y,saved[3]-.08):Math.max(y,saved[1]+.08);
+    }else if(start.inside)return move(x-start.x,y-start.y);
+    else zone=[Math.min(start.x,x),Math.min(start.y,y),Math.max(start.x,x),Math.max(start.y,y)];
+    paint();
+  };
+  canvas.onpointercancel=()=>{start=null;zone=saved.slice();paint()};
+  canvas.onpointerup=e=>{
+    if(!start||!canvas.hasPointerCapture(e.pointerId))return;
+    start=null;
+    if(zone[2]-zone[0]<.075||zone[3]-zone[1]<.075){canvas.onpointercancel();return toast("Draw a larger parking zone.")}
+    commit();
+  };
+  canvas.onkeydown=e=>{
+    const delta={ArrowLeft:[-.03,0],ArrowRight:[.03,0],ArrowUp:[0,-.03],ArrowDown:[0,.03]}[e.key];
+    if(!delta)return;
+    e.preventDefault();e.stopPropagation();
+    if(busy||start||window.replaying||!hasFrame)return;
+    if(e.shiftKey){zone[2]=clamp(zone[2]+delta[0],zone[0]+.08);zone[3]=clamp(zone[3]+delta[1],zone[1]+.08);paint()}
+    else move(...delta);
+    commit();
+  };
+  const redraw=()=>{if(canvas.isConnected&&!pane.hidden){if(!document.hidden && document.body.dataset.page==="live")paint();setTimeout(redraw,850)}};
+  requestAnimationFrame(redraw);
+  return canvas;
+}
 async function refreshPane(){
   const turn=++request;
   try {
@@ -63,12 +141,14 @@ async function refreshPane(){
 function build(s){
   let o=s.options;
   const controls=make("div");
-  async function change(key,value,rebuild=true){
+  async function change(key,value,rebuild=true,capture=false){
     const next={...o,[key]:value};
+    if(!next.parking || key==="zone")next.parked_view=[];
     controls.inert=true;
     try{
-      await save({id:s.id,options:next});
-      s.options=o=next;
+      const result=await save({id:s.id,options:next,capture});
+      s.options=o=result.options||next;
+      if(["parking","parked_view","zone","missing"].includes(key))s.parking="Checking parking space…";
       if(rebuild && lastId===s.id)build(s);
       refresh();
     }finally{controls.inert=false}
@@ -80,11 +160,31 @@ function build(s){
       if(!e.value || !e.checkValidity()){e.value=o[key];return toast("Choose "+min+" to "+max+" seconds.")}
       try{await change(key,+e.value,false)}catch(err){e.value=o[key];toast(err.message)}
     };
-    return row("Wait (seconds)","",e);
+    return row(key==="missing"?"Missing for (seconds)":"Wait (seconds)","",e);
   }
-  controls.append(heading("Live view"),personSwitch(),option("zoom","AI auto-zoom","Follow a person without moving the camera."),
+  controls.append(heading("Live view"),option("labels","Person & animal labels","Show names above detected people and moving animals. Live video only."),
+    personSwitch(),option("zoom","AI auto-zoom","Follow a person without moving the camera."),
     option("heat","Activity heatmap","Show where people move during this viewing session."));
-  if(o.heat)controls.append(make("button",{textContent:"Clear heatmap",onclick:()=>save({reset:true}).then(heat,e=>toast(e.message))}));
+  if(o.heat)controls.append(make("div",{className:"heatScale"},"Less",make("i"),"More"),
+    make("p",{id:"heatStatus",className:"note",textContent:"Checking activity…"}),
+    make("button",{textContent:"Clear heatmap",onclick:()=>save({reset:true}).then(heat,e=>toast(e.message))}));
+  controls.append(heading("Parking protection"),option("parking","Motorcycle & car theft detection","Save a protected clip if a parked vehicle moves away. Use a fixed camera."));
+  if(o.parking){
+    const manual=!!o.parked_view?.length;
+    const reference=make("button",{textContent:manual?"Use vehicle detection":"Save parked view",onclick:async()=>{
+      if(!manual && (!hasFrame || window.replaying))return toast("Return to live video first.");
+      try{await change("parked_view",[],true,!manual)}
+      catch(err){toast(err.message)}
+    }});
+    controls.append(make("output",{id:"parkingStatus",textContent:s.parking}),
+      parkingEditor(o.zone,zone=>change("zone",zone,manual)),
+      note("Drag the box and its corners around one parking space. Wait for Armed. A blocked view or poor lighting can cause a false alert."),
+      reference,
+      note(manual?"Watching for changes to your saved view. Moving the box or turning this rule off clears the reference.":"For a covered vehicle, save the occupied view to watch for changes instead of recognizing a car or motorcycle."),
+      seconds("missing",3,20),
+      note("See Events → Possible theft. Turn on Background alerts for notifications. No automatic siren."));
+    if(s.canMonitor && !o.monitor)controls.append(note("Enable Monitor this camera below to keep watching after switching cameras."));
+  }
   controls.append(heading("Record events"),motionSwitch(),note("Each enabled rule also saves its own clips, even when general motion recording is off."),
     option("tripwire","Virtual tripwire","Detect people crossing a line."));
   if(o.tripwire){
@@ -135,23 +235,30 @@ function build(s){
   for(const m of s.monitors)list.append(note(m.camera+" · "+(m.error || (m.saving?"Recording":m.state))));
   controls.append(list);
   pane.replaceChildren(controls);
+  if(o.parking)parkingStatus(s.parking);
+  if(o.heat)heat();
 }
 setInterval(async()=>{
   const list=$("#monitorList");
   if(!list || pane.hidden || document.hidden || document.body.dataset.page!=="live")return;
   try{
     const s=await api("/api/analytics");
+    if(lastId!==s.id || !list.isConnected)return;
+    parkingStatus(s.parking);
     list.replaceChildren(...s.monitors.map(m=>note(m.camera+" · "+(m.error || (m.saving?"Recording":m.state)))));
   }catch{}
-},5000);
+},2500);
 new MutationObserver(()=>{if(!pane.hidden)refreshPane()}).observe(pane,{attributes:true,attributeFilter:["hidden"]});
 document.addEventListener("motion",()=>{if(!pane.hidden && current?.id!==lastId)refreshPane()});
 
 const overlay=$("#thermal");
 async function heat(){
   overlay.hidden=!motion.heat || !hasFrame || window.replaying || document.body.dataset.page!=="live";
+  const status=$("#heatStatus");
+  if(status && overlay.hidden)status.textContent="Return to live video to see the heatmap.";
   if(overlay.hidden || document.hidden)return;
   const {cells}=await api("/api/heat").catch(()=>({cells:[]}));
+  if(status)status.textContent=!cells.length?"Heatmap unavailable.":cells.some(Boolean)?"Warmer colors show more foot traffic. Switching cameras clears the map.":"Waiting for a person to move through the picture.";
   const peak=Math.max(1,...cells);
   const w=overlay.width,h=overlay.height=Math.max(1,Math.round(w*img.videoHeight/(img.videoWidth||1)));
   const ctx=overlay.getContext("2d");

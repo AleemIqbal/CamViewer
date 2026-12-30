@@ -490,6 +490,7 @@ let background = null;
 function appSwitch(title,hint,on,change) {
   const input = el("input",{type:"checkbox",className:"switch",checked:on});
   input.setAttribute("role","switch");
+  input.setAttribute("aria-label",title);
   input.onchange = () => { const want = input.checked; attempt(input,() => change(want),() => input.checked = !want); };
   return row(title,hint,input);
 }
@@ -497,14 +498,14 @@ function appSettings() {
   const out = [group("Motion recording",motionSwitch()),group("When a person shows",personSwitch())];
   if (window.cameraExtras) out.push(window.cameraExtras());
   if (background) out.push(group("In the background",
-    appSwitch("Picture-in-picture on minimize","Minimize CamViewer to keep the live camera above other windows. Press Esc to return.",background.pip_on_minimize===true,
+    appSwitch("Automatic picture-in-picture","Float the live camera when another app covers CamViewer or you minimize it. Press Esc in the small window to return.",background.pip_on_minimize===true,
       async on => { ({background} = await api("/api/app",{pip_on_minimize:on})); }),
     appSwitch("Keep running after closing","CamViewer stays next to the clock and goes on recording. To quit, right-click its icon",background.keep_running,
       async on => { ({background} = await api("/api/app",{keep_running:on})); }),
     appSwitch("Start with Windows","Opens quietly in the background when you sign in",background.start_with_windows,
       async on => { ({background} = await api("/api/app",{start_with_windows:on})); })));
   if (window.phone?.canPip() && window.phone.autoPip) out.push(group("In the background",
-    appSwitch("Picture-in-picture on minimize","Keep the live camera in a floating window when you go Home.",window.phone.autoPip(),
+    appSwitch("Automatic picture-in-picture","Float the live camera when you switch apps or go Home.",window.phone.autoPip(),
       on => window.phone.setAutoPip(on))));
   if (window.phone?.canLock) out.push(group("Privacy",
     appSwitch("App lock","Ask for your fingerprint, face or phone PIN when CamViewer opens. Screenshots of CamViewer are blocked while this is on",window.phone.locks(),

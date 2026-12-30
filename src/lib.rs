@@ -12,6 +12,7 @@ pub mod motion;
 pub mod mp4;
 pub mod old;
 pub mod onvif;
+mod parking;
 pub mod person;
 pub mod replay;
 pub mod rtsp;

@@ -4,6 +4,9 @@
 // pipeline instead, set CAMVIEWER_PERSON_CLIP to a local video of a person entering.
 const {chromium}=require('./target/browser/node_modules/playwright-core'),assert=require('assert'),net=require('net'),{spawn,execFileSync}=require('child_process'),fs=require('fs'),path=require('path');
 const personClip=process.env.CAMVIEWER_PERSON_CLIP;
+const healthTest=process.env.HEALTH_TEST;
+let departed=false,disconnected=false;
+const feeds=new Set();
 const ff=process.env.FFMPEG||path.resolve("target/browser/node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe");
 const probe=process.env.FFPROBE||path.resolve("target/browser/node_modules/@ffprobe-installer/win32-x64/ffprobe.exe");
 const work=fs.mkdtempSync(path.resolve("target/browser/run-")),folder=path.join(work,"recordings");fs.mkdirSync(folder);
@@ -14,7 +17,7 @@ const run=(args)=>execFileSync(ff,["-loglevel","error","-y",...args],{cwd:work,w
 if(personClip) {
   assert(fs.statSync(personClip).isFile());
   run(["-i",path.resolve(personClip),"-an","-vf","fps=12,tpad=start=36:start_mode=clone","-t","40","-vcodec","libx264","-preset","veryfast","-bf","0","-pix_fmt","yuv420p","-g","12","-x264opts","aud=1:scenecut=0:slice-max-size=32000","-f","h264","film.bin"]);
-} else run(["-f","lavfi","-i","testsrc2=size=480x270:rate=12","-t","4","-an","-vcodec","libx264","-preset","ultrafast","-g","12","-x264opts","aud=1:scenecut=0","-f","h264","film.bin"]);
+} else run(["-f","lavfi","-i","testsrc2=size=480x270:rate=12",...(healthTest?["-vf","drawbox=x=0:y=0:w=iw:h=ih:color=gray:t=fill:enable='gte(t,3)'"]:[]),"-t","4","-an","-vcodec","libx264","-preset","ultrafast","-g","12","-x264opts","aud=1:scenecut=0","-f","h264","film.bin"]);
 run(["-f","lavfi","-i","sine=frequency=420:sample_rate=16000","-t","4","-ac","1","-c:a","aac","-f","adts","tone.bin"]);
 const first="motion_"+stamp+".mp4";
 if(!personClip){
@@ -27,12 +30,16 @@ for(const nal of raw){if((nal[0]&31)===9)frames.push([]);frames.at(-1).push(nal)
 const aac=fs.readFileSync(path.join(work,"tone.bin"));
 for(let i=0;i<aac.length;){const len=((aac[i+3]&3)<<11)|(aac[i+4]<<3)|(aac[i+5]>>5);assert(len>=7);sounds.push(aac.slice(i+7,i+len));i+=len}
 const server=net.createServer(socket=>{
- let inc="",interval,n=0,j=0,seq=0;
+ if(disconnected)return socket.destroy();
+ feeds.add(socket);
+ socket.on("close",()=>feeds.delete(socket));
+ let inc="",interval,n=0,j=0,seq=0,clearFrame=false;
  const send=(ch,mark,data,time)=>{
    const b=Buffer.alloc(16);b[0]=36;b[1]=ch;b.writeUInt16BE(data.length+12,2);b[4]=128;b[5]=96+ch/2+(mark?128:0);b.writeUInt16BE((seq++)%65536,6);b.writeUInt32BE(time,8);socket.write(Buffer.concat([b,data]));
  };
  function tick(){
-  const f=frames[n%frames.length];
+  if(n%12===0 && departed)clearFrame=true;
+  const f=frames[healthTest ? (clearFrame ? 36+n%12 : n%36) : n%frames.length];
   for(const nal of f)send(0,nal===f.at(-1),nal,n*7500);
   n++;
   if(pcm){
@@ -64,8 +71,8 @@ let browser,engine;
  const settings=personClip ?
    {motion_people:true,person_highlight:true,person_siren:true,analytics:{main:{vehicles:true,animals:true,zoom:true,heat:true}}} :
    {others:[cam("aabbccdd","Porch"),cam("11112222","Driveway")],analytics:{aabbccdd:{monitor:true}}};
- fs.writeFileSync(path.join(work,"config.json"),JSON.stringify({...cam("main","Gate"),local_audio:true,motion_clips:true,...settings}));
- engine=spawn("target/release/examples/serve.exe",[work],{windowsHide:true});engine.stderr.on("data",b=>console.error(b.toString()));
+ fs.writeFileSync(path.join(work,"config.json"),JSON.stringify({...cam("main","Gate"),local_audio:true,motion_clips:!healthTest,...settings}));
+ engine=spawn(process.env.CAMVIEWER_SERVE||"target/release/examples/serve.exe",[work],{windowsHide:true});engine.stderr.on("data",b=>console.error(b.toString()));
  const addr=await new Promise((r,j)=>{engine.stdout.once("data",b=>r(b.toString().trim()));engine.on("error",j)});
  browser=await chromium.launch({executablePath:process.env.CHROME||"C:/Program Files/Google/Chrome/Application/chrome.exe",headless:true,args:["--mute-audio","--autoplay-policy=no-user-gesture-required","--use-fake-device-for-media-stream","--use-fake-ui-for-media-stream"]});
  const page=await browser.newPage({viewport:{width:1400,height:890}});page.setDefaultTimeout(11000);
@@ -113,11 +120,46 @@ let browser,engine;
  }
  const shot=async name=>page.screenshot({path:path.join(work,name+".png")});
  const click=id=>page.click("#"+id);
+ if(process.env.PLAYBACK_AUDIO_TEST){
+   await require("./test_playback_audio.cjs")({page,click,folder,first,work});
+   assert.deepEqual(errors,[]);
+   return;
+ }
+ if(healthTest){
+   await require("./test_health.cjs")({page,click,shot,api,folder,run,depart:()=>{departed=true},disconnect:on=>{
+     disconnected=on;
+     if(on)for(const socket of feeds)socket.destroy();
+   }});
+   assert.deepEqual(errors,[]);
+   return;
+ }
  if(process.env.PREFERENCES_TEST){
    await require("./test_preferences.cjs")({page,click,shot,api,folder,first,work});
    assert.deepEqual(errors,[]);
    return;
  }
+ // Resize the real loopback video through the desktop PiP layout. The live
+ // MediaSource must survive both the animation and the return to the app.
+ await page.waitForFunction(()=>img.currentTime>.35 && !img.paused && img.videoWidth>0);
+ const live=await page.evaluate(()=>{
+   const start={source:img.currentSrc,time:img.currentTime};
+   window.desktopPip(true);
+   return start;
+ });
+ for(const width of [456,445,436,420,409,403,400]){
+   await page.setViewportSize({width,height:Math.round(width*9/16)});
+   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())));
+   assert(await page.evaluate(source=>{
+     const box=img.getBoundingClientRect();
+     return img.currentSrc===source && !img.paused && !img.error &&
+       box.width===innerWidth && box.height===innerHeight;
+   },live.source),"The PiP picture should fill each frame without restarting");
+ }
+ await page.waitForFunction(t=>img.currentTime>t+.15,live.time);
+ await page.evaluate(()=>window.desktopPip(false));
+ await page.setViewportSize({width:1400,height:890});
+ assert.equal(await page.evaluate(()=>img.currentSrc),live.source);
+ console.log("Live PiP resize and return kept the same playing stream");
  console.log("monitor",(await api("/api/analytics")).monitors);
  await click("tabAI");
  await page.waitForSelector("#aiPane input");
