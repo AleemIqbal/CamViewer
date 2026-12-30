@@ -1,0 +1,96 @@
+/* Camera health */
+#healthPage{display:block;overflow:auto;scrollbar-gutter:stable;font-variant-numeric:tabular-nums}
+.healthWrap{max-width:1500px;margin:0 auto;display:grid;gap:16px;grid-template-columns:minmax(0,1fr);padding:6px 2px 12px}
+.healthHead,.healthStat{display:flex;align-items:center;gap:12px}
+.healthHead>:first-child{margin-right:auto}
+.healthHead h3{font:600 18px/1.25 var(--display)}
+#healthTitle{font-size:28px;letter-spacing:-.5px}
+#healthRefresh{padding:0;min-height:36px;width:36px;border-radius:50%;color:var(--muted);background:var(--panel)}
+#healthRefresh:hover{color:var(--active)}
+#healthWarning,.healthIssue,.healthStat .healthIssue{color:var(--red)}
+#healthWarning{border-left:3px solid;padding:8px 12px;background:#ff807b0c}
+.healthStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.healthPanel,.healthStat{border:1px solid var(--line);border-radius:16px;background:var(--panel);box-shadow:0 4px 15px #0001}
+.healthStat{--accent:var(--live);justify-content:space-between;padding:18px 22px;background:radial-gradient(ellipse at right top,#56dbab0f,transparent 75%),var(--panel)}
+.healthStat:nth-child(2){--accent:var(--active);background:radial-gradient(ellipse at right top,#ffba590e,transparent 75%),var(--panel)}
+.healthStat:nth-child(3){--accent:#89bcff;background:radial-gradient(ellipse at right top,#78abff10,transparent 75%),var(--panel)}
+.healthStat h3,.healthRate small{font-size:14px;color:var(--muted);font-weight:500}
+.healthWrap strong{font:600 34px/1.12 var(--display);display:block;letter-spacing:-.5px;margin:6px 0 3px}
+.healthWrap strong span{font-size:.56em;color:var(--muted);font-weight:500;letter-spacing:0}
+.healthStat small{display:block}
+.healthBadge,#healthRing{display:grid;place-items:center;color:var(--accent);width:48px;height:48px;border-radius:15px;background:color-mix(in srgb,var(--accent) 10%,transparent);flex:none}
+.healthStat svg{width:24px;height:24px}
+#healthRing{position:relative;width:64px;height:64px;border-radius:50%;background:conic-gradient(var(--live) var(--online,0%),var(--line) 0)}
+#healthRing:before{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--panel)}
+#healthRing svg{position:relative}
+.healthTraffic{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:26px;padding:20px 22px}
+#healthChart{position:relative;height:155px;margin-top:10px}
+#healthChart canvas{position:absolute;width:100%;height:100%}
+#healthChart small{position:absolute;top:40%;width:100%;text-align:center}
+.healthRate{border-left:1px solid var(--line);padding-left:24px;display:flex;flex-direction:column;justify-content:center;gap:13px}
+.healthRate strong{font-size:27px;margin:4px 0 0}
+#healthSpeed{color:var(--live)}
+.healthRate p{font-size:12px;color:var(--muted);line-height:1.5}
+.healthDevices{overflow:hidden}
+.healthDevices .healthHead{padding:16px 22px}
+#healthFilter{min-height:34px;font-size:13px;padding:0 10px}
+.healthLine{display:grid;align-items:center;grid-template-columns:minmax(160px,1.6fr) minmax(155px,1.45fr) repeat(4,minmax(82px,1fr)) 34px;gap:10px;padding:15px 22px;border-top:1px solid var(--line)}
+.healthLine:not(.healthColumns):hover{background:#ffffff03}
+.healthColumns{font-size:12px;background:#0d111447;color:var(--muted);padding-block:9px}
+.healthLine b{display:block;font-size:15px;overflow-wrap:anywhere;font-weight:600}
+.healthLine small{display:block;margin-top:3px;font-size:12px;overflow-wrap:anywhere}
+.healthLine button{min-height:32px;width:32px;padding:0;border-color:transparent;background:none;color:var(--muted)}
+.healthLine button:hover{color:var(--active)}
+.healthState{font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:7px;padding:3px 9px;border-radius:20px;background:color-mix(in srgb,currentColor 9%,transparent);color:var(--muted)}
+.healthState:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.healthState[data-state=Live]{color:var(--live)}
+.healthState[data-state=Connecting]{color:var(--active)}
+.healthState:is([data-state=Offline],[data-state=Stalled]){color:var(--red)}
+.healthLine .healthIssue{grid-column:1/-1;margin:0;font-size:13px}
+#healthHint{padding-inline:4px}
+#healthRows>p{padding:22px;text-align:center;color:var(--muted)}
+@media(max-width:1080px){
+  #healthPage{overflow:visible}
+  .healthWrap,.healthStats{gap:12px}
+  .healthStat,.healthTraffic{padding:16px}
+  .healthTraffic{grid-template-columns:minmax(0,1fr) 190px;gap:16px}
+  .healthRate{padding-left:16px}
+  .healthBadge{display:none}
+  #healthRing{width:44px;height:44px}
+  #healthRing svg{width:18px}
+  .healthStat strong{font-size:28px}
+  .healthLine{padding-inline:15px;gap:5px;grid-template-columns:1.2fr 1.25fr repeat(4,1fr) 32px;font-size:13px}
+}
+@media(max-width:900px){
+  .healthLine{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 6px;position:relative}
+  .healthLine>div:first-child{grid-column:span 2}
+  .healthLine>div:nth-child(2){grid-column:span 2;text-align:right;padding-right:36px}
+  .healthLine button{position:absolute;right:9px;top:18px}
+  .healthColumns,#healthRing{display:none}
+  .healthLine>[data-label]:before{content:attr(data-label);display:block;font-size:11px;color:var(--muted);margin-bottom:2px}
+}
+@media(max-width:720px){
+  .rail button,.rail a{min-width:0;font-size:11px}
+  .healthWrap{padding:4px 0;gap:12px}
+  #healthTitle{font-size:22px}
+  .healthHead{gap:6px}
+  .healthHead h3{font-size:16px}
+  .healthHead small{font-size:11px}
+  .healthStats{gap:6px}
+  .healthStat{padding:12px 8px;align-items:flex-start;border-radius:12px}
+  .healthStat h3{font-size:11px}
+  .healthStat small{font-size:10.5px}
+  .healthStat strong{font-size:22px;margin:7px 0}
+  .healthTraffic{grid-template-columns:minmax(0,1fr);gap:12px}
+  #healthChart{height:117px}
+  .healthRate{border-left:0;border-top:1px solid var(--line);padding:12px 0 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .healthRate p{grid-column:1/-1;font-size:11px}
+  .healthRate strong{font-size:22px}
+  .healthRate small{font-size:12px}
+  .healthDevices .healthHead{padding:12px 14px}
+  #healthFilter{font-size:12px;max-width:46%;min-height:38px}
+  .healthLine{padding:13px;font-size:12px}
+  .healthLine button{min-height:40px;top:12px}
+  #healthHint{font-size:12px}
+}
+@media(max-width:380px){#healthTime{font-size:0}.rail{padding-inline:4px}.rail a,.rail button{font-size:10px}.healthStat h3{font-size:10px}.healthStat strong{font-size:19px}}

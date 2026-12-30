@@ -26,7 +26,11 @@ pub struct Status {
 /// A person in view: a number that stays the same, and where, as shares of the picture (left, top, right, bottom).
 pub type Shown = (u32, [f32; 4]);
 #[derive(Default)]
-struct View { people: Vec<Shown>, last: Option<Instant>, blind: Option<Instant> }
+struct View {
+    people: Vec<Shown>, last: Option<Instant>, blind: Option<Instant>,
+    animals: Vec<[f32;4]>, animal_time: Option<Instant>, parking: Option<&'static str>,
+    reference: Option<(Instant,[f32;4],Vec<u8>)>,
+}
 
 pub struct Motion { ended:AtomicBool, heat:Mutex<Vec<u32>>, pub status: Mutex<Status>, quiet: Mutex<Instant>, view: Mutex<View>, storage: Arc<Storage> }
 
@@ -99,7 +103,10 @@ impl Motion {
             if !watcher.wanted() { std::thread::sleep(Duration::from_millis(500)); continue }
             if let Some((params, epoch)) = live.open(Duration::from_secs(1)) {
                 let result = watcher.watch(&live, params, epoch);
-                watcher.view.lock().unwrap().people.clear();
+                {
+                    let mut v = watcher.view.lock().unwrap();
+                    v.people.clear(); v.animals.clear(); v.parking = None; v.reference=None;
+                }
                 if let Err(e) = result {
                     { let mut status=watcher.status.lock().unwrap();status.saving=false; status.error=format!("Motion detection: {e}"); }
                     std::thread::sleep(Duration::from_secs(5));
@@ -123,6 +130,17 @@ impl Motion {
         let v = self.view.lock().unwrap();
         if v.last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) { v.people.clone() } else { vec![] }
     }
+    pub fn animals(&self) -> Vec<[f32;4]> {
+        let v = self.view.lock().unwrap();
+        if v.animal_time.is_some_and(|t|t.elapsed()<Duration::from_millis(1200)) { v.animals.clone() } else { vec![] }
+    }
+    pub fn parking(&self) -> &'static str {
+        self.view.lock().unwrap().parking.unwrap_or("Waiting for video")
+    }
+    pub fn parked_view(&self, zone:[f32;4])->Option<Vec<u8>> {
+        let v=self.view.lock().unwrap();
+        v.reference.as_ref().filter(|(t,z,_)|t.elapsed()<Duration::from_secs(4) && *z==zone).map(|(_,_,data)|data.clone())
+    }
     /// Was a person in view this recently?
     pub fn someone(&self, within: Duration) -> bool { self.view.lock().unwrap().last.is_some_and(|t| t.elapsed() < within) }
     /// Another camera is coming into view: whoever was seen is not there, nor is what is still being looked at.
@@ -136,6 +154,9 @@ impl Motion {
         let (mut watcher, mut keen, mut clip, mut seq): (Watcher, Watcher, Option<Clip>, _) = Default::default();
         let (mut known, mut scene): (Vec<[f32; 4]>, _) = (vec![], Scene::default());
         let mut rules=Rules::default();
+        let mut parking=crate::parking::Watch::default();
+        let mut check_at=Instant::now();
+        let mut history=crate::parking::History::default();
         let mut settings=Options::default();
         let first_camera=self.status.lock().unwrap().suffix.clone();
         let mut sampled = Instant::now();
@@ -144,6 +165,12 @@ impl Motion {
             let s = self.status.lock().unwrap().clone();
             if s.suffix!=first_camera {break}
             let o=&s.options;
+            if (o.parking,o.zone,o.missing)!=(settings.parking,settings.zone,settings.missing) || o.parked_view!=settings.parked_view {
+                parking=Default::default();
+                history=Default::default();
+                let mut v=self.view.lock().unwrap();
+                v.parking=None;v.reference=None;
+            }
             if *o!=settings {rules=Rules::default();settings=o.clone();}
             let on=s.on || o.monitor || o.rules();
             let stay=s.siren || s.highlight || o.active();
@@ -155,7 +182,8 @@ impl Motion {
             for frame in frames {
                 let skipped = seq.is_some_and(|s| frame.seq != s + 1);
                 seq = Some(frame.seq);
-                if skipped { self.finish(&mut clip)? }
+                if skipped { self.finish(&mut clip)?; history=Default::default(); }
+                if parking.armed() { history.push(frame.clone(),o.missing); }
                 if let Some(c) = &mut clip { c.writer.frame(&frame).map_err(|e| e.to_string())? }
                 let want = if sampled.elapsed() < SAMPLE { Want::Nothing } else { Want::Whole };
                 let mut seen = false;
@@ -176,12 +204,22 @@ impl Motion {
                     if let (Some(l), Some(picture)) = (&lookout, view.whole) {
                         let fresh = scene.new_in(&view.small, view.columns, quiet, &known);
                         let movement = keen.moved(view.small.clone(), view.columns, quiet, clip.is_some(), true);
-                        if quiet { rules=Rules::default(); known.clear(); }
+                        if quiet {
+                            rules=Rules::default(); known.clear();
+                            parking=Default::default(); history=Default::default();
+                            let mut v=self.view.lock().unwrap();
+                            v.parking=None; v.reference=None; v.animals.clear(); v.people.clear();
+                        }
                         if !quiet && o.abandoned && rules.left_behind(o,&fresh,&keen.changed,Instant::now()) {
                             tags.insert("Left object".into());
                             best=Preview::from(&picture,0.6);
                         }
-                        if !quiet && (movement || (stay && !known.is_empty())) { l.look(Look { picture, changed: keen.changed.clone(), fresh, movement }) }
+                        let zone=(o.parking && sampled>=check_at).then_some(o.zone);
+                        if !quiet && (zone.is_some() || movement || (stay && !known.is_empty())) {
+                            if l.look(Look { picture, changed: keen.changed.clone(), fresh, movement },zone,!o.parked_view.is_empty()) && zone.is_some() {
+                                check_at=sampled+Duration::from_secs(1);
+                            }
+                        }
                     }
                 }
                 // Only a person counts then, not the movement itself.
@@ -192,6 +230,7 @@ impl Motion {
                     if sight.moving && ((s.on && s.people) || o.monitor) {seen=true}
                     let mut score=0f32;
                     for &(kind,p) in &sight.objects {
+                        let kind=if kind=="Animal" {"Animal"} else {"Vehicle"};
                         if (kind=="Vehicle" && o.vehicles) || (kind=="Animal" && o.animals) {
                             tags.insert(kind.into());score=score.max(p.score);
                         }
@@ -200,6 +239,33 @@ impl Motion {
                     let (w, h) = (params.width as f32, params.height as f32);
                     let mut v = self.view.lock().unwrap();
                     if v.blind.is_none_or(|t| Instant::now() > t) {
+                        if let Some((zone,mut cars))=sight.parked.filter(|(z,_)|o.parking && *z==o.zone) {
+                            let sample=crate::parking::pattern(&sight.picture,zone);
+                            if !o.parked_view.is_empty() {
+                                cars.clear();
+                                if crate::parking::similar(&o.parked_view,&sample) {
+                                    cars.push(crate::parking::Vehicle {kind:"Parked view",area:zone});
+                                }
+                            }
+                            v.reference=Some((Instant::now(),zone,sample));
+                            if let Some(kind)=parking.sample(&cars,Instant::now(),o.missing) {
+                                tags.insert(crate::parking::EVENT.into());
+                                tags.insert(kind.into());
+                                score=score.max(1.9);
+                            } else if !parking.armed() {
+                                history=Default::default();
+                            }
+                            v.parking=Some(if !o.parked_view.is_empty() && !parking.armed() {
+                                "Waiting for saved view"
+                            } else {parking.status()});
+                        }
+                        if o.labels {
+                            let animals:Vec<_>=sight.objects.iter().filter(|(kind,_)|*kind=="Animal").map(|(_,p)|{
+                                let [l,t,r,b]=p.area;
+                                [l/w,t/h,r/w,b/h].map(|x|x.clamp(0.,1.))
+                            }).collect();
+                            if !animals.is_empty() { v.animals=animals; v.animal_time=Some(Instant::now()); }
+                        }
                         if !known.is_empty() { v.last = Some(Instant::now()) }
                         v.people = sight.people.iter().map(|t| (t.number, [t.area[0] / w, t.area[1] / h, t.area[2] / w, t.area[3] / h].map(|v| v.clamp(0., 1.)))).collect();
                         rules.track(o,&v.people,Instant::now(),&mut tags);
@@ -223,10 +289,13 @@ impl Motion {
                     if tags.is_empty() {tags.insert("Motion".into());}
                     if let Some(c)=&mut clip { c.moved=Instant::now() }
                     else {
-                        clip=self.begin(live,&params,frame.seq)?;
-                        if clip.is_some() { crate::alerts::tell(&s.camera,&tags,best.as_ref()); }
+                        let theft=tags.contains(crate::parking::EVENT);
+                        if theft { crate::alerts::tell(&s.camera,&tags,best.as_ref()); }
+                        clip=self.begin(live,&params,frame.seq,if theft { history.take() } else { vec![] })?;
+                        if clip.is_some() && !theft { crate::alerts::tell(&s.camera,&tags,best.as_ref()); }
                     }
                 }
+                if tags.contains(crate::parking::EVENT) { history=Default::default(); }
                 if let Some(c)=&mut clip {
                     if tags.iter().any(|k| !c.tags.contains(k) && k!="Motion") && !c.tags.is_empty() {
                         crate::alerts::tell(&s.camera,&tags,best.as_ref());
@@ -241,7 +310,7 @@ impl Motion {
         self.finish(&mut clip)
     }
     /// Start a clip a little before the movement, at a picture that stands alone.
-    fn begin(&self, live: &Live, params: &Params, until: u64) -> Result<Option<Clip>, String> {
+    fn begin(&self, live: &Live, params: &Params, until: u64, mut before:Vec<Arc<Frame>>) -> Result<Option<Clip>, String> {
         let folder=match self.storage.writable(){
             Ok(p)=>p,
             Err(e)=>{self.status.lock().unwrap().error=e.text;return Ok(None)}
@@ -250,7 +319,9 @@ impl Motion {
             self.status.lock().unwrap().error = "Motion clips paused: this device's storage is almost full.".into();
             return Ok(None);
         }
-        let before: Vec<Arc<Frame>> = live.state().recent.iter().filter(|f| f.seq <= until).cloned().collect();
+        if before.is_empty() {
+            before = live.state().recent.iter().filter(|f| f.seq <= until).cloned().collect();
+        }
         if self.ended.load(Ordering::Relaxed) || before.last().map(|f| f.seq) != Some(until) { return Ok(None) }
         let mut status = self.status.lock().unwrap();
         let mut writer = match Writer::new(&folder, &clip_name("motion", &status.suffix), params.clone()) {
@@ -267,6 +338,7 @@ impl Motion {
         let data=serde_json::json!({"tags":c.tags,"count":c.count,"seconds":c.writer.seconds()});
         let done = c.writer.finish();
         if let Ok(path)=&done {
+            if c.tags.contains(crate::parking::EVENT) { let _=std::fs::File::create_new(path.with_extension("keep")); }
             let _=std::fs::write(path.with_extension("json"),data.to_string());
             if let (Some(p),Some(name))=(c.best,path.file_name().and_then(|n|n.to_str())) {
                 let folder=path.parent().unwrap().join("thumbs");

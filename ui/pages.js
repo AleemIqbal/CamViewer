@@ -30,7 +30,7 @@ const kind = clip => clip.motion ? "Motion" : "Recording";
 const megabytes = clip => (clip.size/1048576).toFixed(1)+" MB";
 
 // ---------- pages ----------
-const PAGES = ["live","grid","playback","events"];
+const PAGES = ["live","grid","playback","events","health"];
 let lastPage = "live";
 let page = "live", clips = [], failure = "", chosen = null;
 function route() {
@@ -39,7 +39,7 @@ function route() {
   const moved = next!==page;
   page = next;
   document.body.dataset.page = page;
-  for (const p of ["grid","playback","events"]) $("#"+p+"Page").hidden = p!==page;
+  for (const p of PAGES.slice(1)) $("#"+p+"Page").hidden = p!==page;
   for (const a of document.querySelectorAll(".rail a")) {
     a.hash==="#"+page ? a.setAttribute("aria-current","page") : a.removeAttribute("aria-current");
   }
@@ -495,6 +495,49 @@ window.motionSwitch = motionSwitch;
 
 // ---------- player ----------
 const player = $("#player"), seek = $("#seek"), button = $("#pause"), elapsed = $("#elapsed");
+// Restore sound before the first clip starts. Changing the source (including
+// Auto-next) keeps this player and leaves the live intercom alone.
+const playbackVolume = $("#playbackVolume"), playbackMute = $("#playbackMute");
+const audioKey = "cam-playback-audio";
+let audible = 100;
+try {
+  const saved = JSON.parse(localStorage.getItem(audioKey));
+  if (Number.isInteger(saved?.volume) && saved.volume>0 && saved.volume<=100) audible = saved.volume;
+  player.volume = audible/100;
+  player.muted = saved?.muted === true;
+} catch {}
+function showPlaybackVolume() {
+  const value = Math.round(player.volume*100);
+  if (value>0) audible = value;
+  const muted = player.muted || !value;
+  const level = muted ? 0 : value;
+  playbackVolume.value = level;
+  playbackVolume.style.setProperty("--progress",level+"%");
+  playbackVolume.setAttribute("aria-valuetext",level+"%");
+  $("#playbackLevel").textContent = level+"%";
+  playbackMute.title = muted ? "Unmute playback" : "Mute playback";
+  playbackMute.setAttribute("aria-label",playbackMute.title);
+  playbackMute.classList.toggle("muted",muted);
+  playbackMute.querySelector("use").setAttribute("href",muted ? "#i-muted" : "#i-listen");
+}
+playbackVolume.oninput = () => {
+  player.volume = playbackVolume.valueAsNumber/100;
+  player.muted = player.volume===0;
+  showPlaybackVolume();
+};
+playbackMute.onclick = () => {
+  const restore = player.muted || !player.volume;
+  if (!player.volume) player.volume = audible/100;
+  player.muted = !restore;
+  showPlaybackVolume();
+  savePlaybackVolume();
+};
+function savePlaybackVolume() {
+  try { localStorage.setItem(audioKey,JSON.stringify({volume:audible,muted:player.muted || !player.volume})); } catch {}
+}
+playbackVolume.onchange = savePlaybackVolume;
+player.onvolumechange = showPlaybackVolume;
+showPlaybackVolume();
 let resume;
 const clock = s => Math.floor(s/60)+":"+String(Math.floor(s)%60).padStart(2,"0");
 function idle() {

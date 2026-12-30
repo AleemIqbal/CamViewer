@@ -284,6 +284,10 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--active)}
 #sirenAuto{position:absolute;left:50%;top:14px;transform:translateX(-50%);min-height:40px;padding:0 14px;border:0;background:#0b0e0de0;font-size:13px;white-space:nowrap}
 #people{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #people[hidden]{display:none}
+#subjectNames{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+#subjectNames span{position:absolute;transform:translate(-50%,-100%);background:#ffba59;color:#16140e;border:1px solid #0003;border-radius:5px;padding:2px 7px;font-size:12px;font-weight:700;box-shadow:0 1px 5px #0006}
+#subjectNames .animal{background:#63e3bf}
+.following #subjectNames span{transition:left .4s ease-out,top .4s ease-out}
 #people rect{fill:none;stroke:var(--active);stroke-width:2.5px;vector-effect:non-scaling-stroke;transition:x .25s linear,y .25s linear,width .25s linear,height .25s linear}
 
 /* ---- recordings ---- */
@@ -314,9 +318,17 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 .screen{position:relative;flex:1;min-height:0;display:grid;place-items:center;background:#060807}
 .screen video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 [data-state=empty] #player,[data-state=open] .screen .note,[data-state=empty] .playerBar{display:none}
-.playerBar{display:grid;gap:8px;padding:12px 16px}
+.playerBar{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;padding:12px 16px}
 #seek{width:100%}
 #elapsed{font-variant-numeric:tabular-nums;color:var(--muted)}
+#playerTitle{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.playbackAudio,.clipActions{display:flex;align-items:center;gap:8px}
+.playbackAudio{flex:0 0 206px;margin-left:auto;padding-right:6px}
+#playbackMute{width:40px;flex:none;padding:0}
+#playbackMute.muted{color:var(--active)}
+#playbackVolume{flex:1;height:40px}
+#playbackLevel{width:4.5ch;text-align:right;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+.clipActions{flex-wrap:wrap}
 .library{display:flex;flex-direction:column;min-height:0}
 .libraryHead{display:grid;gap:12px;padding:16px;border-bottom:1px solid var(--line)}
 .libraryHead .seg button{flex:1}
@@ -452,8 +464,9 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 .audioKeys{grid-template-columns:repeat(3,minmax(0,1fr)) minmax(148px,1.15fr);gap:12px}
 .audioKeys .volume{grid-template-columns:1fr auto;gap:0 8px;padding:0 4px 0 10px;min-width:0}
 #volumeValue{color:var(--text);font-variant-numeric:tabular-nums;font-weight:600}
-#volume{grid-column:1/-1;background:linear-gradient(90deg,var(--active) var(--progress,65%),var(--line-strong) 0) center/100% 4px no-repeat}
-#volume::-webkit-slider-thumb{background:var(--active);box-shadow:0 0 0 1px var(--active)}
+#volume{grid-column:1/-1}
+#volume,#playbackVolume{background:linear-gradient(90deg,var(--active) var(--progress,65%),var(--line-strong) 0) center/100% 4px no-repeat}
+#volume::-webkit-slider-thumb,#playbackVolume::-webkit-slider-thumb{background:var(--active);box-shadow:0 0 0 1px var(--active)}
 .audioKeys button{border-radius:12px;background:linear-gradient(105deg,color-mix(in srgb,var(--tone) 8%,var(--panel)),var(--raised));border-color:color-mix(in srgb,var(--tone) 14%,var(--line))}
 .audioKeys button:hover:enabled{border-color:var(--tone);background:color-mix(in srgb,var(--tone) 12%,var(--panel))}
 .audioKeys button[aria-pressed=true]{background:color-mix(in srgb,var(--tone) 17%,var(--panel));border-color:var(--tone)}
@@ -558,7 +571,11 @@ img:not(.loaded){visibility:hidden}
 #aiPane .setRow{gap:8px}
 #aiPane input[type=number]{width:76px}
 #aiPane .note{line-height:1.4;margin:8px 0}
-#wireEditor{display:block;touch-action:none;width:100%;margin:6px 0;border-radius:8px;cursor:crosshair;background:#080c10;border:1px solid var(--line)}
+#wireEditor,#zoneEditor{display:block;touch-action:none;width:100%;margin:6px 0;border-radius:8px;cursor:crosshair;background:#080c10;border:1px solid var(--line)}
+#parkingStatus{display:block;padding:8px 10px;border-radius:6px;background:var(--raised);color:var(--active)}
+#parkingStatus.armed{color:var(--live)}
+.heatScale{display:flex;gap:10px;align-items:center;margin:8px 0;color:var(--muted);font-size:12px}
+.heatScale i{flex:1;border-radius:6px;height:6px;background:linear-gradient(90deg,#19fbc2,#eeff21,#ff8b23,#ff2121)}
 #thermal{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;object-fit:contain}
 .following #thermal{transition:transform .4s ease-out}
 #rewindBar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--raised);font-variant-numeric:tabular-nums;color:var(--active)}
@@ -604,7 +621,15 @@ img:not(.loaded){visibility:hidden}
 #timeKey span:nth-child(2),.lane .movement{--tone:#ad93ed}
 #timeKey span:nth-child(3),.lane .detected{--tone:#45cea0}
 #timeKey span:nth-child(4),.lane .protected{--tone:#edaf53}
-.playerBar .row{flex-wrap:wrap}
+.playerBar .row{flex-wrap:wrap;container-type:inline-size}
+@container (max-width:720px){#playerTitle{display:none}}
+@media(max-width:1250px){.playbackAudio{flex-basis:170px}.clipActions :is(button,select,a){padding-inline:9px}}
+@media(max-width:720px){
+  .playbackAudio{flex:1 0 136px;padding:0}
+  .clipActions{flex:1 0 100%}
+  .clipActions :is(button,a){flex:1;justify-content:center}
+  #pause{padding-inline:10px}
+}
 @media(max-width:1080px){.libraryHead{max-height:none}.playerPanel{overflow:visible}}
 @media(max-width:540px){#timeline{padding:8px}.timeHead{gap:4px}#timeKey{gap:8px}.timeHead :is(button,select){padding:0 5px}#gridPage>.row{gap:5px}}
 #eventList .clip small{position:absolute;left:6px;top:6px;right:6px;padding:3px 6px;color:white;text-align:left;background:#0b0e0dcc;border-radius:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -613,6 +638,7 @@ img:not(.loaded){visibility:hidden}
 @media(max-width:370px){.toolbar button{font-size:10px}#timeKey{gap:5px}#timeKey span{font-size:10px}.timeHead button{min-width:26px}}
 @media(min-width:1081px){#sideTabs{position:sticky;top:0;background:var(--panel);z-index:3}}
 </style>
+<link rel="stylesheet" href="/health.css">
 </head>
 <body>
 <svg hidden aria-hidden="true"><defs>
@@ -623,6 +649,7 @@ img:not(.loaded){visibility:hidden}
 <symbol id="i-snap" viewBox="0 0 24 24"><path d="M4 7h3l2-3h6l2 3h3q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V9q0-2 2-2ZM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></symbol>
 <symbol id="i-full" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/></symbol>
 <symbol id="i-listen" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 8.4h3.3l5-4.2A1 1 0 0 1 13 5v14a1 1 0 0 1-1.7.8l-5-4.2H3a1.5 1.5 0 0 1-1.5-1.5V9.9A1.5 1.5 0 0 1 3 8.4Z"/><path stroke-width="2" d="M16 8.6a5 5 0 0 1 0 6.8M19 5.5a9 9 0 0 1 0 13"/></symbol>
+<symbol id="i-muted" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 8.4h3.3l5-4.2A1 1 0 0 1 13 5v14a1 1 0 0 1-1.7.8l-5-4.2H3a1.5 1.5 0 0 1-1.5-1.5V9.9A1.5 1.5 0 0 1 3 8.4Z"/><path stroke-width="2" d="m16.5 9 6 6m0-6-6 6"/></symbol>
 <symbol id="i-mic" viewBox="0 0 24 24"><rect x="8" y="1.5" width="8" height="13" rx="4" fill="currentColor" stroke="none"/><path stroke-width="2" d="M4.8 10.8a7.2 7.2 0 0 0 14.4 0M12 18v4M9 22h6"/></symbol>
 <symbol id="i-alarm" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M5 17v-4a7 7 0 0 1 14 0v4ZM8 13a1 1 0 0 0 2 0q0-1.7 1.6-2.1a1 1 0 0 0-.5-1.9A4 4 0 0 0 8 13Z"/><path stroke-width="2.2" d="M4 20h16M12 1.5v1.7M3.8 4.6l1.4 1.5m15-1.5-1.4 1.5M1.5 12h.7m19.6 0h.7"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M4 17h16l-2-4V9a6 6 0 0 0-12 0v4ZM10 21h4"/></symbol>
@@ -637,6 +664,9 @@ img:not(.loaded){visibility:hidden}
 <symbol id="i-flip" viewBox="0 0 24 24"><path d="M5 9l7-6 7 6ZM5 15l7 6 7-6ZM3 12h18"/></symbol>
 <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8M5 9.500V20h5v-6h4v6h5V9.500"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></symbol>
+<symbol id="i-health" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+<symbol id="i-drive" viewBox="0 0 24 24"><rect x="2" y="12" width="20" height="8" rx="2.5"/><path d="m2 14 3-9q.4-1 2-1h10q1.6 0 2 1l3 9M6 16h.1m3 0h.1"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 9a8.3 8.3 0 1 0 0 6m0-11v5h-5"/></symbol>
 <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
 <symbol id="i-light" viewBox="0 0 24 24"><path d="M9 18h6M10 21.500h4M8.500 15a6.500 6.500 0 1 1 7 0v3h-7Z"/></symbol>
@@ -657,6 +687,7 @@ img:not(.loaded){visibility:hidden}
 <a href="#grid"><svg aria-hidden="true"><use href="#i-grid"/></svg>Grid</a>
 <a href="#playback"><svg aria-hidden="true"><use href="#i-play"/></svg>Playback</a>
 <a href="#events"><svg aria-hidden="true"><use href="#i-events"/></svg>Events</a>
+<a href="#health"><svg aria-hidden="true"><use href="#i-health"/></svg>Health</a>
 <span class="spacer"></span>
 <button id="settingsBtn"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
 </nav>
@@ -675,6 +706,7 @@ img:not(.loaded){visibility:hidden}
 <video id="img" muted playsinline autoplay aria-label="Live video"></video>
 <canvas id="thermal" width="640" height="360" hidden></canvas>
 <svg id="people" aria-hidden="true" preserveAspectRatio="xMidYMid meet" hidden></svg>
+<div id="subjectNames" aria-hidden="true"></div>
 <div class="msg" id="msg">
 <svg class="eye" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="20"/><circle cx="24" cy="24" r="10"/><circle cx="24" cy="24" r="3"/><path class="sweep" d="M24 4a20 20 0 0 1 20 20"/></svg>
 <strong id="headline">Connecting to camera</strong><p id="detail">Waiting for the video stream…</p>
@@ -762,6 +794,47 @@ img:not(.loaded){visibility:hidden}
 <div class="row"><h2 id="gridTitle">All cameras</h2><span class="spacer"></span><select id="gridLayout" aria-label="Grid columns"><option value="auto">Auto</option><option value="1">1 column</option><option value="2">2 columns</option><option value="3">3 columns</option><option value="4">4 columns</option></select><button id="editGrid" aria-pressed="false">Edit layout</button><button id="resetGrid" hidden>Reset</button><button id="gridAdd">Add camera</button></div>
 <div id="gridTiles"></div><p class="note" id="gridNote" role="status"></p>
 </main>
+<main class="page" id="healthPage" aria-labelledby="healthTitle" hidden>
+<div class="healthWrap">
+  <div class="healthHead">
+    <h2 id="healthTitle">Camera health</h2>
+    <small id="healthTime">Reading streams…</small>
+    <button id="healthRefresh" title="Refresh health" aria-label="Refresh health"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
+  </div>
+  <p role="status" id="healthWarning" hidden></p>
+  <div class="healthStats">
+    <section class="healthStat">
+      <div><h3>Live cameras</h3><strong id="healthOnline">—</strong><small id="healthOffline"></small></div>
+      <div id="healthRing" aria-hidden="true"><svg><use href="#i-live"/></svg></div>
+    </section>
+    <section class="healthStat">
+      <div><h3>Recording now</h3><strong id="healthRec">—</strong><small id="healthMonitors"></small></div>
+      <div class="healthBadge"><svg aria-hidden="true"><use href="#i-events"/></svg></div>
+    </section>
+    <section class="healthStat">
+      <div><h3>Free storage</h3><strong id="healthFree">—</strong><small id="healthDisk">Recording drive</small></div>
+      <div class="healthBadge"><svg aria-hidden="true"><use href="#i-drive"/></svg></div>
+    </section>
+  </div>
+  <section class="healthPanel healthTraffic">
+    <div>
+      <div class="healthHead"><h3>Video bitrate</h3><small>Last 60 seconds</small></div>
+      <div id="healthChart"><canvas aria-label="Combined incoming video bitrate over the last minute" role="img"></canvas><small hidden>Waiting for video</small></div>
+    </div>
+    <div class="healthRate">
+      <div><small>Combined bitrate</small><strong id="healthSpeed">—</strong></div>
+      <div><small>24-hour estimate</small><strong id="healthDaily">—</strong></div>
+      <p>Estimated video size if all live streams recorded continuously at their recent rates.</p>
+    </div>
+  </section>
+  <section class="healthPanel healthDevices">
+    <div class="healthHead"><h3>Camera details</h3><select id="healthFilter" aria-label="Filter cameras"><option value="all">All cameras</option><option value="live">Live</option><option value="issues">Needs attention</option><option value="idle">Idle</option></select></div>
+    <div class="healthLine healthColumns" aria-hidden="true"><span>Camera</span><span>Stream</span><span>Frame rate</span><span>Bitrate</span><span>Uptime</span><span>Last drop</span><span></span></div>
+    <div id="healthRows"></div>
+  </section>
+  <p class="note" id="healthHint">Idle cameras have no open stream. Enable “Monitor this camera” in Live → AI to keep checking a saved camera in the background.</p>
+</div>
+</main>
 <main class="page" id="playbackPage" aria-labelledby="playbackTitle" hidden>
 <section class="panel playerPanel" id="playerBox" data-state="empty">
 <div class="screen"><video id="player" playsinline preload="auto"></video><p class="note">Choose a recording to play it here.</p></div>
@@ -774,10 +847,16 @@ img:not(.loaded){visibility:hidden}
 </section>
 <div class="playerBar">
 <input aria-label="Seek" type="range" id="seek" min="0" value="0" disabled>
-<div class="row"><button id="pause">Play</button><span id="elapsed" role="status"></span><b id="playerTitle"></b><span class="spacer"></span>
+<div class="row"><button id="pause">Play</button><span id="elapsed" role="status"></span><b id="playerTitle"></b>
+<div class="playbackAudio" role="group" aria-label="Recording sound">
+<button id="playbackMute" aria-label="Mute playback"><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#i-listen"/></svg></button>
+<input id="playbackVolume" aria-label="Playback volume" type="range" min="0" max="100" value="100" autocomplete="off">
+<output id="playbackLevel" for="playbackVolume" aria-hidden="true">100%</output>
+</div>
+<div class="clipActions">
 <select id="rate" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
 <button id="protectClip" hidden>Protect</button><button id="keepClip" hidden>Save to this device</button>
-<a class="quiet" id="downloadClip" download>Download</a></div>
+<a class="quiet" id="downloadClip" download>Download</a></div></div>
 </div>
 </section>
 <section class="panel library">
@@ -795,7 +874,7 @@ img:not(.loaded){visibility:hidden}
 <section class="panel eventsPanel">
 <div class="eventsHead"><div><h2 id="eventsTitle">Events</h2><p class="note" id="eventsState" role="status"></p></div><div id="eventsSwitch"></div></div>
 <div id="eventSearch"><input type="search" placeholder="Camera or event" aria-label="Search events" id="searchEvents">
-<select id="eventKind" aria-label="Event type"><option value="">All events</option><option>Person</option><option>Vehicle</option><option>Animal</option><option>Tripwire</option><option>Loitering</option><option>Left object</option><option>Protected</option></select>
+<select id="eventKind" aria-label="Event type"><option value="">All events</option><option>Person</option><option>Vehicle</option><option>Animal</option><option>Possible theft</option><option>Tripwire</option><option>Loitering</option><option>Left object</option><option>Protected</option></select>
 <input type="date" id="eventDay" aria-label="Event date">
 <label>From <input type="time" id="eventFrom"></label><label>To <input type="time" id="eventTo"></label>
 <label>People ≥ <input type="number" min="0" max="99" id="eventPeople" value="0"></label>
@@ -1018,7 +1097,7 @@ $("#stopBtn").onclick = () => { moving = moving || $("#stopBtn"); stop(); };
 const keys = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
 let keyDown = null;
 document.addEventListener("keydown", (e) => {
-  if (!ptzReady || document.body.dataset.page!=="live" || $("dialog[open]") || /INPUT|SELECT/.test(e.target.tagName) || !keys[e.key]) return;
+  if (!ptzReady || document.body.dataset.page!=="live" || $("dialog[open]") || /INPUT|SELECT|CANVAS/.test(e.target.tagName) || !keys[e.key]) return;
   if (keyDown) { e.preventDefault(); return; }
   e.preventDefault(); keyDown = e.key; const [x,y] = keys[e.key]; move(x,y,0,$(`#pad [data-x="${x}"][data-y="${y}"]`));
 });
@@ -1097,6 +1176,44 @@ window.desktopPip = on => {
   pip(on);
 };
 window.phonePip = on => { document.body.classList.toggle("phone",on); pip(on); };     // called by the Android app
+// Android animates from the actual picture within the WebView. Send normalized
+// layout coordinates so the native side can account for display density and insets.
+if (window.phone?.pipSource) {
+  let pending, previous;
+  function sendSource() {
+    if (document.body.dataset.page!=="live" || document.body.classList.contains("pip") || !innerWidth || !innerHeight) return;
+    const box=$("#video").getBoundingClientRect();
+    const aspect=img.videoWidth && img.videoHeight ? img.videoWidth/img.videoHeight : 16/9;
+    const w=Math.min(box.width,box.height*aspect), h=w/aspect;
+    const x=box.left+(box.width-w)/2, y=box.top+(box.height-h)/2;
+    const position=[x/innerWidth,y/innerHeight,(x+w)/innerWidth,(y+h)/innerHeight]
+      .map(v=>Math.max(0,Math.min(1,v)));
+    if(previous && position.every((v,i)=>Math.abs(v-previous[i])<.001))return;
+    previous=position;
+    window.phone.pipSource(...position);
+  }
+  const schedule=()=>{clearTimeout(pending);pending=setTimeout(sendSource,80)};
+  new ResizeObserver(schedule).observe($("#video"));
+  for(const type of ["scroll","resize"])window.addEventListener(type,schedule,{passive:true});
+  document.addEventListener("page",schedule);
+  img.addEventListener("resize",schedule);
+  document.addEventListener("DOMContentLoaded",sendSource);
+}
+// A native app switch should never dismiss an editor or jump out of playback.
+if (window.ipc || window.phone?.pipAvailable) {
+  let available;
+  const syncPip = () => {
+    const ready = document.body.dataset.page==="live" && !window.replaying && !$("dialog[open]");
+    if (ready===available) return;
+    available=ready;
+    window.ipc?.postMessage(ready ? "pip-watch" : "pip-pause");
+    window.phone?.pipAvailable?.(ready);
+  };
+  document.addEventListener("DOMContentLoaded",syncPip);
+  document.addEventListener("page",syncPip);
+  document.addEventListener("replay",syncPip);
+  new MutationObserver(syncPip).observe(document.body,{attributes:true,subtree:true,attributeFilter:["open"]});
+}
 $("#pipBtn").hidden = !(window.ipc || window.phone?.canPip() || (!window.phone && document.pictureInPictureEnabled));
 $("#pipBtn").onclick = async () => {
   if (window.ipc) { pip(true); window.ipc.postMessage("pip-on"); }
@@ -1203,6 +1320,7 @@ $("#autoBtn").onclick = async () => {
 <script src="/intercom.js"></script>
 <script src="/link.js"></script>
 <script src="/grid.js"></script>
+<script src="/health.js"></script>
 <script src="/analytics.js"></script>
 </body>
 </html>

@@ -174,8 +174,100 @@ mod window {
     }
 
     const REST: Duration = Duration::from_millis(700);
+    const COVER_INTERVAL: Duration = Duration::from_millis(110);
     const SMALLEST: LogicalSize<f64> = LogicalSize::new(360., 480.);
     type Place = (tao::dpi::PhysicalPosition<i32>, tao::dpi::PhysicalSize<u32>, bool);
+
+    // GetWindowRect includes invisible resize borders on tiled windows.
+    fn overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
+        a[2].min(b[2]).saturating_sub(a[0].max(b[0])) > 16 &&
+        a[3].min(b[3]).saturating_sub(a[1].max(b[1])) > 16
+    }
+    // WebView2 moves keyboard focus between child windows. Check the actual
+    // foreground application instead of treating every blur as an app switch.
+    fn covering_app(window: &Window) -> Option<isize> {
+        use windows::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
+        let ours = HWND(window.hwnd() as _);
+        unsafe {
+            let top = GetForegroundWindow();
+            if top.is_invalid() || top == ours || GetAncestor(top, GA_ROOTOWNER) == ours ||
+                !IsWindowVisible(ours).as_bool() || IsIconic(ours).as_bool() ||
+                !IsWindowVisible(top).as_bool() || IsIconic(top).as_bool() { return None }
+            let mut pid = 0;
+            GetWindowThreadProcessId(top, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() { return None }
+            let mut name = [0u16; 80];
+            let len = GetClassNameW(top, &mut name) as usize;
+            if matches!(String::from_utf16_lossy(&name[..len]).as_str(),
+                "" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" |
+                "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "#32768" | "tooltips_class32") {
+                return None;
+            }
+            let bounds = |hwnd| {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).ok()?;
+                Some([r.left, r.top, r.right, r.bottom])
+            };
+            overlaps(bounds(ours)?, bounds(top)?).then_some(top.0 as isize)
+        }
+    }
+
+    #[derive(Default)]
+    struct CoverWatch {
+        enabled: bool,
+        next: Option<Instant>,
+        candidate: Option<isize>,
+    }
+    impl CoverWatch {
+        fn reset(&mut self, enabled: bool) {
+            *self = Self { enabled, ..Default::default() };
+        }
+        // Two consecutive samples of the same window avoid transient switches.
+        fn check(&mut self, normal: bool, now: Instant, front: impl FnOnce() -> Option<isize>) -> bool {
+            if !normal || !self.enabled {
+                self.next = None;
+                self.candidate = None;
+                return false;
+            }
+            if self.next.is_some_and(|next| now < next) { return false }
+            self.next = Some(now + COVER_INTERVAL);
+            let top = front();
+            let covered = top.is_some() && self.candidate == top;
+            self.candidate = top;
+            covered
+        }
+    }
+
+    #[test]
+    fn ignore_adjacent_and_other_monitor_windows() {
+        let viewer = [-1200, 20, -10, 800];
+        assert!(!overlaps(viewer, [0, 0, 1000, 800]));
+        assert!(!overlaps(viewer, [-18, 50, 800, 500]));
+        assert!(!overlaps(viewer, [-1000, 795, -200, 1000]));
+        assert!(overlaps(viewer, [-400, 400, 50, 600]));
+        assert!(overlaps(viewer, [-1280, 0, 0, 900]));
+    }
+    #[test]
+    fn float_only_for_a_stable_cover_while_enabled() {
+        let mut watch = CoverWatch::default();
+        let mut time = Instant::now();
+        assert!(!watch.check(true, time, || panic!("off must stay idle")));
+        assert!(watch.next.is_none());
+        watch.reset(true);
+        assert!(!watch.check(true, time, || Some(1)));
+        assert!(!watch.check(true, time, || panic!("too soon")));
+        for front in [None, Some(1), Some(2)] {
+            time += COVER_INTERVAL;
+            assert!(!watch.check(true, time, || front));
+        }
+        time += COVER_INTERVAL;
+        assert!(watch.check(true, time, || Some(2)));
+        assert!(!watch.check(false, time, || panic!("already in PiP")));
+        assert!(watch.next.is_none());
+        assert!(!watch.check(true, time, || Some(2)));
+        watch.reset(false);
+        assert!(!watch.check(true, time + COVER_INTERVAL, || panic!("turned off")));
+    }
 
     /// Picture in picture: a small window without a frame, above all others. It opens where it was left last time,
     /// or in the corner of the same screen when there is no such place or its screen is gone.
@@ -194,15 +286,125 @@ mod window {
         let h=h.clamp(1,(r.bottom-r.top).max(1));
         [x.clamp(r.left,r.right-w),y.clamp(r.top,r.bottom-h),w,h]
     }
-    fn fit_pip(window: &Window, preferred: [i32;4]) {
-        let [x,y,w,h]=visible_bounds(window,preferred);
-        window.set_outer_position(tao::dpi::PhysicalPosition::new(x,y));
-        window.set_inner_size(tao::dpi::PhysicalSize::new(w as u32,h as u32));
+    // Commit position and size together. Saved dimensions describe the picture,
+    // while SetWindowPos includes the invisible resize borders and shadow.
+    fn place_pip(window: &Window, [x,y,w,h]: [i32;4]) {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+        let (outer,inner) = (window.outer_size(),window.inner_size());
+        let width = w.saturating_add(outer.width.saturating_sub(inner.width) as i32);
+        let height = h.saturating_add(outer.height.saturating_sub(inner.height) as i32);
+        if unsafe { SetWindowPos(HWND(window.hwnd() as _), None, x, y, width, height, flags) }.is_err() {
+            window.set_outer_position(tao::dpi::PhysicalPosition::new(x,y));
+        }
+        // Moving to a screen with different DPI can change the border width.
+        let size = tao::dpi::PhysicalSize::new(w as u32,h as u32);
+        if window.inner_size() != size { window.set_inner_size(size); }
     }
-    fn shrink(window: &Window, last: Option<[i32; 4]>) -> Place {
+    fn fit_pip(window: &Window, preferred: [i32;4]) {
+        place_pip(window,visible_bounds(window,preferred));
+    }
+    fn animations_enabled() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut enabled = 0i32;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+            Some(std::ptr::addr_of_mut!(enabled).cast()), Default::default()) };
+        ok.is_ok() && enabled != 0
+    }
+
+    const GLIDE: Duration = Duration::from_millis(220);
+    struct PipEntry {
+        from: [i32;4],
+        to: [i32;4],
+        start: Instant,
+        next: Instant,
+    }
+    impl PipEntry {
+        // Approach the saved corner from slightly inside the work area. The
+        // full-size window stays behind the new application throughout setup.
+        fn new(to: [i32;4], work: [i32;4], scale: f64, now: Instant) -> Self {
+            let [l,t,r,b] = work;
+            let [x,y,w,h] = to;
+            let growth = 1.14_f64.min((r-l) as f64/w as f64).min((b-t) as f64/h as f64);
+            let axis = |p: i32, size: i32, low: i32, high: i32| {
+                let extent = ((size as f64 * growth).round() as i32).clamp(1,high-low);
+                let inward = (low as f64+high as f64-2.*p as f64-size as f64)/(high-low) as f64;
+                let pos = p + ((size-extent) as f64/2. + inward*40.*scale).round() as i32;
+                (pos.clamp(low,high-extent),extent)
+            };
+            let (left,width) = axis(x,w,l,r);
+            let (top,height) = axis(y,h,t,b);
+            // Let WebView2 paint the compact layout before lifting it above
+            // the other window. Never block the event loop or the video.
+            let start = now + Duration::from_millis(32);
+            Self { from:[left,top,width,height],to,start,next:start }
+        }
+        fn frame(&self, now: Instant) -> [i32;4] {
+            let progress = now.saturating_duration_since(self.start).as_secs_f64()/GLIDE.as_secs_f64();
+            let remaining = (1.-progress).max(0.).powi(3);
+            std::array::from_fn(|i| self.to[i] + ((self.from[i]-self.to[i]) as f64*remaining).round() as i32)
+        }
+        fn advance(&mut self, window: &Window, now: Instant) -> bool {
+            if now < self.next { return false }
+            if self.next == self.start { window.set_always_on_top(true); }
+            let bounds = self.frame(now);
+            place_pip(window,bounds);
+            self.next = now + Duration::from_millis(16);
+            now >= self.start + GLIDE
+        }
+    }
+
+    #[test]
+    fn pip_glides_inside_monitor_and_lands_exactly_even_after_dropped_frames() {
+        let now=Instant::now();
+        for to in [[-416,799,400,225],[-1920,0,640,360],[-1300,300,500,400],[-1920,0,1920,1040]] {
+            let entry=PipEntry::new(to,[-1920,0,0,1040],1.5,now);
+            assert_eq!(entry.frame(now),entry.from);
+            if to[2]<1920 { assert!(entry.from[2]>to[2]); }
+            let mut last=entry.from;
+            for ms in [0,16,33,80,108,144,211,220,500] {
+                let next=entry.frame(entry.start+Duration::from_millis(ms));
+                assert!(next[0]>=-1920 && next[1]>=0 && next[0]+next[2]<=0 && next[1]+next[3]<=1040);
+                for i in 0..4 {assert!((next[i]-to[i]).abs()<=(last[i]-to[i]).abs());}
+                last=next;
+            }
+            assert_eq!(last,to);
+        }
+    }
+
+    #[test]
+    fn native_pip_frames_do_not_activate_the_window() {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
+        // Test the real Win32 sizing path without displaying a camera or
+        // changing focus. No WebView, account or settings folder is needed.
+        let events = EventLoopBuilder::<String>::with_user_event().with_any_thread(true).build();
+        let window = WindowBuilder::new().with_visible(false).build(&events).unwrap();
+        let scale = window.scale_factor();
+        let target = visible_bounds(&window, [60,80,(400.*scale) as i32,(225.*scale) as i32]);
+        let (_,entry) = shrink(&window,Some(target),true);
+        let id = HWND(window.hwnd() as _);
+        if let Some(mut glide) = entry {
+            assert_eq!(pip_place(&window),Some(glide.from));
+            for ms in [0,16,50,100,180,220] {
+                let t = glide.start + Duration::from_millis(ms);
+                assert_eq!(glide.advance(&window,t),ms==220);
+                assert_eq!(pip_place(&window),Some(glide.frame(t)));
+                assert_ne!(unsafe {GetForegroundWindow()},id);
+            }
+        }
+        assert_eq!(pip_place(&window),Some(target));
+        assert_ne!(unsafe {GetForegroundWindow()},id);
+    }
+
+    fn shrink(window: &Window, last: Option<[i32; 4]>, animate: bool) -> (Place, Option<PipEntry>) {
         use windows::Win32::{Foundation::{HWND, POINT}, Graphics::Gdi::*};
         let maximized = window.is_maximized();
-        if maximized { window.set_maximized(false) }
+        if maximized {
+            // Restoring via SW_RESTORE would steal focus from the new app.
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+            unsafe { let _ = ShowWindow(HWND(window.hwnd() as _), SW_SHOWNOACTIVATE); }
+        }
         let before = (window.outer_position().unwrap_or_default(), window.inner_size(), maximized);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let (screen, here) = unsafe {
@@ -215,14 +417,19 @@ mod window {
         let (mut w, mut h) = last.map_or(((400. * scale) as i32, (225. * scale) as i32), |p| (p[2], p[3]));
         if found { (w, h) = (w.min(info.rcWork.right - info.rcWork.left), h.min(info.rcWork.bottom - info.rcWork.top)) }
         window.set_decorations(false);
-        window.set_always_on_top(true);
         window.set_min_inner_size(Some(LogicalSize::new(200., 112.)));
-        // Move first: a screen with another scale would change the size afterwards.
-        if let (true, Some([x, y, ..])) = (here, last) { window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y)) }
-        window.set_inner_size(tao::dpi::PhysicalSize::new(w, h));
-        if found && !here { window.set_outer_position(tao::dpi::PhysicalPosition::new(info.rcWork.right - w - gap, info.rcWork.bottom - h - gap)) }
-        if let Some(p) = pip_place(window) { fit_pip(window,p) }
-        before
+        let r=info.rcWork;
+        let (x,y) = match (here,last) {
+            (true,Some([x,y,..])) => (x,y),
+            _ if found => (r.right-w-gap,r.bottom-h-gap),
+            _ => (before.0.x,before.0.y),
+        };
+        let to=visible_bounds(window,[x,y,w,h]);
+        let entry = (animate && found && r.right>r.left && r.bottom>r.top && animations_enabled())
+            .then(|| PipEntry::new(to,[r.left,r.top,r.right,r.bottom],scale,Instant::now()));
+        place_pip(window,entry.as_ref().map_or(to,|e|e.from));
+        if entry.is_none() { window.set_always_on_top(true); }
+        (before,entry)
     }
     /// The small window's place, as `shrink` takes it.
     fn pip_place(window: &Window) -> Option<[i32; 4]> {
@@ -313,6 +520,8 @@ mod window {
         let mut screens: Option<Instant> = None;
         let mut dragged = false;
         let mut moved: Option<Instant> = None;              // it was moved or resized since, last at this time
+        let mut cover = CoverWatch::default();
+        let mut entry: Option<PipEntry> = None;
         events.run(move |event, _, flow| {
             let mut quit = false;
             // Keep the place once the window rests, and at once when it is about to go.
@@ -321,6 +530,13 @@ mod window {
                 Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => true,
                 _ => false,
             };
+            if leaving { entry = None; }
+            if matches!(&event, Event::UserEvent(m) if m.starts_with("move-") || m=="screens") {
+                if let Some(animation) = entry.take() {
+                    place_pip(&window,animation.to);
+                    window.set_always_on_top(true);
+                }
+            }
             if screens.is_some_and(|t| t.elapsed()>=REST) {
                 screens = None;
                 if before.is_some() && !minimized(&window) {
@@ -343,14 +559,16 @@ mod window {
                     "screens" => { dragged=false; screens=Some(Instant::now()); },
                     "fullscreen" => window.set_fullscreen(Some(Fullscreen::Borderless(None))),
                     "window" => window.set_fullscreen(None),
-                    "pip-on" => if before.is_none() { before = Some(shrink(&window, app.pip_place())); (opened, moved) = (pip_place(&window), None) },
+                    "pip-watch" => cover.reset(app.pip_on_minimize()),
+                    "pip-pause" => cover.reset(false),
+                    "pip-on" => if before.is_none() { before = Some(shrink(&window, app.pip_place(), false).0); (opened, moved) = (pip_place(&window), None) },
                     "auto-pip" if before.is_none() && minimized(&window) && app.pip_on_minimize() => {
                         if let Some(page) = &view {
                             // Restore first so shrink saves the actual window bounds.
                             use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
                             unsafe { let _ = ShowWindow(HWND(window.hwnd() as _), SW_RESTORE); }
                             let _ = page.evaluate_script("window.desktopPip?.(true)");
-                            before = Some(shrink(&window, app.pip_place()));
+                            before = Some(shrink(&window, app.pip_place(), false).0);
                             (opened, moved) = (pip_place(&window), None);
                         }
                     }
@@ -381,6 +599,7 @@ mod window {
                     let _ = send.send_event("auto-pip".into());
                 }
                 Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                    cover.reset(false);
                     window.set_visible(false);
                     match &tray {
                         Some(t) if app.keeps_running() => {
@@ -396,7 +615,24 @@ mod window {
                 }
                 _ => {}
             }
-            *flow = match screens.or(moved.filter(|_| before.is_some())) { Some(t) => ControlFlow::WaitUntil(t + REST), None => ControlFlow::Wait };
+            if cover.check(view.is_some() && before.is_none() && !quit, Instant::now(), || covering_app(&window)) {
+                cover.reset(app.pip_on_minimize());
+                if cover.enabled {
+                    if let Some(page) = &view {
+                        let _ = page.evaluate_script("window.desktopPip?.(true)");
+                        let (place,animation) = shrink(&window, app.pip_place(), true);
+                        before = Some(place);
+                        entry = animation;
+                        opened = entry.as_ref().map(|e|e.to).or_else(||pip_place(&window));
+                        moved = None;
+                    }
+                }
+            }
+            if entry.as_mut().is_some_and(|e| e.advance(&window,Instant::now())) { entry=None; }
+            let rest = screens.or(moved.filter(|_| before.is_some())).map(|t| t + REST);
+            *flow = match rest.into_iter().chain(cover.next).chain(entry.as_ref().map(|e|e.next)).min() {
+                Some(t) => ControlFlow::WaitUntil(t), None => ControlFlow::Wait,
+            };
             if quit {
                 window.set_visible(false);
                 if let Some(t) = &tray { t.remove() }

@@ -26,7 +26,9 @@ const FIELDS: [&str; 8] = ["v380_number", "ip", "user", "password", "lan_passwor
 const HIDDEN: &str = "********";
 const PAGE_HEADERS: &[(&str, &str)] = &[("Cache-Control", "no-store"), ("Content-Security-Policy",
     "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' blob:; frame-ancestors 'none'")];
-const PAGES: [(&str, &str, &[u8]); 10] = [
+const PAGES: [(&str, &str, &[u8]); 12] = [
+    ("/health.js", "text/javascript; charset=utf-8", include_bytes!("../ui/health.js")),
+    ("/health.css", "text/css; charset=utf-8", include_bytes!("../ui/health.css")),
     ("/preferences.js", "text/javascript; charset=utf-8", include_bytes!("../ui/preferences.js")),
     ("/analytics.js", "text/javascript; charset=utf-8", include_bytes!("../ui/analytics.js")),
     ("/viewer.js", "text/javascript; charset=utf-8", include_bytes!("../ui/viewer.js")),
@@ -391,6 +393,32 @@ impl App {
         if self.cloud.allowed_to_help() { out.extend(self.cloud.reachable().into_iter().filter(|v| v.2.is_none()).map(|v| own(v, false))) }
         out
     }
+    // Read existing connections only. Opening Health must not wake idle cameras.
+    fn health(&self) -> Value {
+        let now = crate::live::tick();
+        let cameras: Vec<_> = self.tiles().into_iter().map(|tile| {
+            let active = tile.source.is_none();
+            let source = if active { Some((self.live.clone(), Some(self.motion.clone()))) }
+                else if let Some(m) = self.monitors.lock().unwrap().get(&tile.id) {
+                    Some((m.live.clone(), Some(m.worker.clone())))
+                } else {
+                    self.extras.lock().unwrap().get(&tile.id).map(|(l,_)| (l.clone(), None))
+                };
+            let stream = source.map(|(live, worker)| {
+                let mut info = live.health(now);
+                if let Some(worker) = worker {
+                    let m = worker.status.lock().unwrap();
+                    info["saving"] = json!(m.saving);
+                    info["monitor"] = json!(m.options.monitor);
+                    if !m.error.is_empty() { info["error"] = json!(m.error); }
+                    if m.options.parking { info["parking"] = json!(worker.parking()); }
+                }
+                info
+            });
+            json!({"id":tile.id,"name":tile.name,"v380":tile.v380,"active":active,"stream":stream})
+        }).collect();
+        json!({"cameras":cameras})
+    }
     /// All cameras in one answer, because a browser opens only six at once. Each part is: camera (1 byte), kind (1 byte),
     /// length (4 bytes), data. Kinds: 0 the list of cameras, 1 what a camera is doing, 2 its video format, 3 video.
     fn grid(self: &Arc<Self>, r: &mut Reply) -> Io {
@@ -584,6 +612,7 @@ impl App {
         match q.path.as_str() {
             "/api/live" => self.stream(r),
             "/api/grid" => self.grid(r),
+            "/api/health" => r.json(200,&self.health()),
             "/api/app" => r.json(200, &self.background()),
             "/api/storage" => r.json(200,&self.storage.describe()),
             "/api/sirens" => r.json(200,&self.siren_library()),
@@ -600,7 +629,7 @@ impl App {
                     let s=m.worker.status.lock().unwrap();
                     json!({"id":key,"camera":s.camera,"state":state,"error":s.error,"saving":s.saving})
                 }).collect();
-                r.json(200,&json!({"id":id,"options":Self::options(&c,&id),"monitors":monitors,
+                r.json(200,&json!({"id":id,"options":Self::options(&c,&id),"monitors":monitors,"parking":self.motion.parking(),
                     "audio":c.get("local_audio")==Some(&json!(true)), "has_audio":self.live.has_audio(),
                     "notifications":crate::alerts::ENABLED.load(Ordering::Relaxed),"desktop":crate::DESKTOP,
                     "sharing":c.get("share_clips")==Some(&json!(true)), "paired":self.link.paired(),
@@ -619,11 +648,11 @@ impl App {
                 let s = self.live.state();
                 let out = json!({"video": s.status, "fps": (s.fps * 10.).round() / 10., "recording": s.recording.is_some(),
                     "record_error": s.record_error, "configured": configured, "server": server, "route": if self.cloud.active() { "v380" } else { self.link.route() }, "controls": controls, "camera": camera,
-                    "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved+extra_saved, "error": m.error, "zoom":m.options.zoom, "heat":m.options.heat,"rules":m.options.rules() || m.options.monitor}});
+                    "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved+extra_saved, "error": m.error, "zoom":m.options.zoom, "labels":m.options.labels, "heat":m.options.heat,"rules":m.options.rules() || m.options.monitor}});
                 drop(s);
                 r.json(200, &out)
             }
-            "/api/people" => r.json(200, &json!({"people": self.motion.people(), "siren": self.speaker.guarding.load(Ordering::Relaxed),
+            "/api/people" => r.json(200, &json!({"people": self.motion.people(), "animals":self.motion.animals(), "siren": self.speaker.guarding.load(Ordering::Relaxed),
                 "error": *self.siren_error.lock().unwrap()})),
             "/api/config" => {
                 let Value::Object(mut c) = profile(&self.config()) else { unreachable!() };
@@ -1090,8 +1119,12 @@ impl App {
                 let mut new=c.clone();
                 if let Some(options)=b.get("options") {
                     if b["id"]!=id {return Err(bad("Camera changed. Please try again."))}
-                    let o:crate::analytics::Options=serde_json::from_value(options.clone()).map_err(|_|bad("Check AI options."))?;
-                    if !o.valid() {return Err(bad("Check the tripwire and detection times."))}
+                    let mut o:crate::analytics::Options=serde_json::from_value(options.clone()).map_err(|_|bad("Check AI options."))?;
+                    if b["capture"]==true && o.parking {
+                        o.parked_view=self.motion.parked_view(o.zone).ok_or_else(||bad("Wait for a live parking check and try again."))?;
+                        if !crate::parking::valid_pattern(&o.parked_view) {return Err(bad("Too little detail. Include the vehicle edges and try again."))}
+                    }
+                    if !o.valid() {return Err(bad("Check the parking zone, tripwire and detection times."))}
                     new.entry("analytics").or_insert(json!({}))[&id]=json!(o);
                 }
                 for (key,field) in [("notifications","notifications"),("sharing","share_clips"),("audio","local_audio")] {
@@ -1102,6 +1135,7 @@ impl App {
                 self.watch_for(&c);
                 if b["notifications"]==true { if let Some(ask)=crate::alerts::ALLOW.get() {ask()} }
                 if b["reset"]==true {self.motion.clear_heat();}
+                if b["capture"]==true {return Ok(json!({"options":Self::options(&c,&id)}))}
                 Ok(done)
             }
             "/api/motion" => {
@@ -1339,6 +1373,11 @@ mod tests {
         assert!(link::Home::library(&*app,clip).is_err());
         assert_eq!(post("/api/analytics","",r#"{"id":"wrong","options":{}}"#).0,400);
         assert_eq!(post("/api/analytics","",r#"{"id":"main","options":{"line":[0,0,0,0]}}"#).0,400);
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","options":{"parking":true,"zone":[0.6,0,0.5,1]}}"#).0,400);
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","options":{"missing":0}}"#).0,400);
+        assert_eq!(post("/api/analytics","",r#"{"id":"main","options":{"parking":true,"labels":true}}"#).0,200);
+        assert!(app.motion.status.lock().unwrap().options.parking);
+        assert!(app.motion.status.lock().unwrap().options.labels);
         assert_eq!(post("/api/analytics","",r#"{"id":"main","sharing":true,"audio":true,"options":{"dwell":15,"vehicles":true}}"#).0,200);
         assert!(app.motion.status.lock().unwrap().options.vehicles);
         assert!(app.live.record_audio.load(Ordering::Relaxed));

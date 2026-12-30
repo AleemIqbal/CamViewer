@@ -25,6 +25,7 @@ pub struct State {
     pub epoch: u64,                     // changes when viewers must start over
     pub status: String,
     pub fps: f64,
+    meter: Meter,
     seq: u64,
     writer: Option<Writer>,
     pub recording: Option<String>,
@@ -32,6 +33,50 @@ pub struct State {
     audio: Option<Option<Audio>>,       // unknown until connected
     audio_name: String,
     listeners: Vec<SyncSender<Vec<u8>>>,
+}
+
+// Keep one minute of video payload sizes, without retaining extra frames.
+// A shared clock lets the dashboard sum the same seconds across cameras.
+#[derive(Default)]
+struct Meter {
+    started: Option<Instant>,
+    lost: Option<Instant>,
+    seconds: VecDeque<(u64, u64)>,
+}
+pub(crate) fn tick() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_secs()
+}
+impl Meter {
+    fn count(&mut self, second: u64, bytes: usize) {
+        self.started.get_or_insert_with(Instant::now);
+        if self.seconds.back().map(|b| b.0) != Some(second) {
+            self.seconds.push_back((second, 0));
+            while self.seconds.len() > 61 { self.seconds.pop_front(); }
+        }
+        self.seconds.back_mut().unwrap().1 += bytes as u64;
+    }
+    fn history(&self, now: u64) -> Vec<Option<u64>> {
+        let mut samples = vec![None; 60];
+        for &(second, bytes) in &self.seconds {
+            let age = now.saturating_sub(second);
+            if (1..=60).contains(&age) { samples[60-age as usize] = Some(bytes*8); }
+        }
+        samples
+    }
+}
+
+#[test]
+fn health_counts_complete_seconds_and_preserves_gaps() {
+    let mut m=Meter::default();
+    m.count(2,100);
+    m.count(2,20);
+    m.count(4,500);
+    assert_eq!(&m.history(4)[57..], &[None,Some(960),None]);
+    assert_eq!(m.history(5)[59],Some(4000));
+    for second in 5..100 {m.count(second,10);}
+    assert_eq!(m.history(99),vec![Some(80);60]);
+    assert_eq!(m.seconds.len(),61);
 }
 
 pub struct Live { state: Mutex<State>, news: Condvar, target: Mutex<(Option<Url>, Arc<AtomicBool>)>, wake: Condvar, paused: AtomicBool,
@@ -57,7 +102,7 @@ impl Live {
     fn make(url: Option<Url>, only: Option<Source>) -> Arc<Live> {
         let live = Arc::new(Live {
             state: Mutex::new(State { params: None, recent: VecDeque::new(), epoch: 0, status: "Not configured".into(), fps: 0., seq: 0,
-                writer: None, recording: None, record_error: String::new(), audio: None, audio_name: String::new(), listeners: vec![] }),
+                meter: Meter::default(), writer: None, recording: None, record_error: String::new(), audio: None, audio_name: String::new(), listeners: vec![] }),
             news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, record_audio:AtomicBool::new(false), closed: AtomicBool::new(false), local: AtomicBool::new(false) });
         let me = live.clone();
         std::thread::spawn(move || me.run());
@@ -65,11 +110,33 @@ impl Live {
     }
     pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    pub(crate) fn health(&self, now: u64) -> serde_json::Value {
+        let s = self.state();
+        let age = s.recent.back().map(|f| f.at.elapsed().as_secs());
+        let state = match (s.status.as_str(), age) {
+            ("Live", Some(0..=4)) => "Live",
+            ("Live", _) => "Stalled",
+            (msg, _) if msg.starts_with("Connecting") => "Connecting",
+            _ => "Offline",
+        };
+        let format = s.params.as_ref().map(|p| format!("{} × {} · {}", p.width, p.height,
+            if p.is_h265() { "H.265" } else { "H.264" }));
+        serde_json::json!({
+            "state":state, "format":format, "fps":s.fps, "age":age,
+            "uptime":s.meter.started.map(|t|t.elapsed().as_secs()),
+            "lost":s.meter.lost.map(|t|t.elapsed().as_secs()),
+            "bits":s.meter.history(now), "recording":s.recording.is_some(),
+            "error":s.record_error, "audio":s.audio.as_ref().map(Option::is_some),
+        })
+    }
+
     pub fn set_url(&self, url: Option<Url>) {
         let mut target = self.target.lock().unwrap();
         if target.0 != url {
             self.stop_recording();
-            forget(&mut self.state());
+            let mut s = self.state();
+            forget(&mut s);
+            s.meter = Meter::default();
         }
         self.say("Connecting...");
         target.0 = url;
@@ -145,6 +212,7 @@ impl Live {
             let target = self.target.lock().unwrap();
             {
                 let mut s = self.state();
+                if was_live && !stop.load(Ordering::Relaxed) { s.meter.lost = Some(Instant::now()); }
                 forget(&mut s);
                 s.audio = None;
                 s.listeners.clear();
@@ -262,6 +330,7 @@ fn play_only(live: &Live, source: &Source, stop: &Arc<AtomicBool>, feed: &mut Fe
     }
 }
 fn forget(s: &mut State) {
+    s.meter.started = None;
     s.recent.clear();
     s.params = None;
     s.fps = 0.;
@@ -308,6 +377,7 @@ impl Sink for Feed<'_> {
                 s.recording = None;
             }
         }
+        s.meter.count(tick(), frame.data.len());
         s.recent.push_back(frame);
         // Keep whole groups of pictures reaching back at least HISTORY.
         while let Some(next) = s.recent.iter().skip(1).position(|f| f.key).map(|i| i + 1) {

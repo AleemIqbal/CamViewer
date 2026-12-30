@@ -187,6 +187,16 @@ function render() {
   img.style.filter = filter;
   img.style.transform = 'translate('+left+'px,'+top+'px) scale('+x*scale+','+y*scale+')';
   $("#people").style.transform = $("#thermal").style.transform = img.style.transform;
+  // Position labels in screen pixels so they remain upright at any zoom or mirror setting.
+  for (const label of $("#subjectNames").children) {
+    const [l,t,r,b]=label.area;
+    const px=w/2+left+x*((l+r)/2-.5)*fit*img.videoWidth*scale;
+    const py=h/2+top+y*((y>0?t:b)-.5)*fit*img.videoHeight*scale;
+    const bottom=py+(b-t)*fit*img.videoHeight*scale;
+    label.hidden=bottom<0 || py>h || px<0 || px>w;
+    label.style.left=Math.max(34,Math.min(w-34,px))+"px";
+    label.style.top=Math.max(26,py-4)+"px";
+  }
   if ($("#preview")) {
     $("#preview").style.filter = filter;
     $("#preview").style.transform = 'scale('+x+','+y+')';
@@ -242,6 +252,24 @@ $("#adjust").onclick = adjust;
 
 // Boxes around people, and the siren that sounds for them. The app looks, this page only draws.
 const people = $("#people"), sirenAuto = $("#sirenAuto");
+const names=$("#subjectNames");
+function drawNames(list,animals){
+  let i=0;
+  function name(text,area){
+    const node=names.children[i++] || names.appendChild(document.createElement("span"));
+    node.textContent=text;
+    node.className=text==="Animal"?"animal":"";
+    node.area=area;
+  }
+  if(motion.labels){
+    for(const [,area] of list)name("Person",area);
+    for(const area of animals)name("Animal",area);
+  }
+  while(names.children.length>i)names.lastChild.remove();
+}
+function clearDetections(){drawPeople([]);names.replaceChildren()}
+document.addEventListener("replay",clearDetections);
+document.addEventListener("page",clearDetections);
 let sirenError = "";
 function drawPeople(list) {
   const w = img.videoWidth, h = img.videoHeight;
@@ -260,10 +288,12 @@ function drawPeople(list) {
 }
 async function lookForPeople() {
   let pause = 1000;
-  if (document.body.dataset.page==="live" && !document.hidden && (motion.highlight || motion.siren || motion.zoom)) {
+  if (document.body.dataset.page==="live" && !document.hidden && (motion.labels || motion.highlight || motion.siren || motion.zoom)) {
     try {
       const s = await api("/api/people");
-      const list=live && hasFrame && !window.replaying ? s.people : [];
+      const show=live && hasFrame && !window.replaying && document.body.dataset.page==="live";
+      const list=show ? s.people : [];
+      drawNames(list,show ? s.animals||[] : []);
       drawPeople(motion.highlight ? list : []);
       const hit=list.find(p=>p[0]===window.aiSubject?.id) || list[0];
       if (hit && motion.zoom) {
@@ -275,8 +305,8 @@ async function lookForPeople() {
       if (s.error && s.error!==sirenError) toast("Siren: "+s.error);
       sirenError = s.error;
       pause = 250;
-    } catch { drawPeople([]); }
-  } else { if(window.aiSubject){ window.aiSubject=null; render(); } drawPeople([]); sirenAuto.hidden = true; }
+    } catch { clearDetections(); }
+  } else { if(window.aiSubject){ window.aiSubject=null; render(); } clearDetections(); sirenAuto.hidden = true; }
   setTimeout(lookForPeople,pause);
 }
 lookForPeople();

@@ -11,21 +11,27 @@ pub struct Options {
     pub tripwire: bool, pub line:[f32;4], pub direction:i8,
     pub loiter:bool, pub dwell:u64, pub abandoned:bool, pub unattended:u64,
     pub vehicles:bool, pub animals:bool, pub zoom:bool, pub heat:bool, pub monitor:bool,
+    pub labels:bool, pub parking:bool, pub zone:[f32;4], pub missing:u64,
+    pub parked_view:Vec<u8>,
 }
 impl Default for Options {
     fn default()->Self {
-        Self { tripwire:false,line:[0.5,0.1,0.5,0.9],direction:0,loiter:false,dwell:20,
+        Self { labels:false,parking:false,zone:[0.2,0.25,0.8,0.9],missing:6,parked_view:vec![],
+            tripwire:false,line:[0.5,0.1,0.5,0.9],direction:0,loiter:false,dwell:20,
             abandoned:false,unattended:45,vehicles:false,animals:false,zoom:false,heat:false,monitor:false }
     }
 }
 impl Options {
     pub fn valid(&self)->bool {
         let [a,b,c,d]=self.line;
+        let [l,t,r,bottom]=self.zone;
+        (self.parked_view.is_empty() || (self.parking && crate::parking::valid_pattern(&self.parked_view))) &&
+        self.zone.iter().all(|v| (0.0..=1.0).contains(v)) && r-l>=0.06 && bottom-t>=0.06 && (3..=20).contains(&self.missing) &&
         self.line.iter().all(|v| (0.0..=1.0).contains(v)) && (a-c).hypot(b-d)>=0.04 &&
             (-1..=1).contains(&self.direction) && (3..=55).contains(&self.dwell) && (10..=300).contains(&self.unattended)
     }
-    pub fn rules(&self)->bool { self.tripwire || self.loiter || self.abandoned || self.animals || self.vehicles }
-    pub fn active(&self)->bool { self.rules() || self.heat || self.zoom || self.monitor }
+    pub fn rules(&self)->bool { self.parking || self.tripwire || self.loiter || self.abandoned || self.animals || self.vehicles }
+    pub fn active(&self)->bool { self.rules() || self.labels || self.heat || self.zoom || self.monitor }
 }
 pub type Tags=BTreeSet<String>;
 pub const COLS:usize=32;
