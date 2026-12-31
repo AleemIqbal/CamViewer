@@ -6,6 +6,7 @@
 <meta name="theme-color" content="#0d1114">
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='8'%20fill='%23f1b355'/%3E%3Ccircle%20cx='16'%20cy='16'%20r='8.5'%20fill='none'%20stroke='%23181307'%20stroke-width='3'/%3E%3Ccircle%20cx='16'%20cy='16'%20r='2.8'%20fill='%23181307'/%3E%3C/svg%3E">
 <title>CamViewer</title>
+<link rel="stylesheet" href="/backup.css">
 <style>
 :root{
   color-scheme:dark;
@@ -53,7 +54,9 @@ button:active:enabled{background:var(--line-strong)}
 .dot,.rec:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
 .live .dot,.rec:before{animation:pulse 2s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.35}}
-#date{color:var(--muted)}#date svg{display:none}
+#version{flex:none;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+#date{color:var(--muted);white-space:nowrap}#date svg{display:none}
+@media(max-width:1100px){#date{display:none}}
 #clock{font:500 22px/1 var(--display);font-variant-numeric:tabular-nums}
 
 /* ---- picture ---- */
@@ -329,6 +332,13 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
 #playbackVolume{flex:1;height:40px}
 #playbackLevel{width:4.5ch;text-align:right;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
 .clipActions{flex-wrap:wrap}
+#driveClip{padding:0 12px}
+#driveClip svg{width:18px;height:18px;color:var(--live)}
+#driveDialog p{color:var(--muted);line-height:1.55;margin:12px 0}
+#driveDialog b{display:block;overflow-wrap:anywhere;margin-top:14px}
+#driveDialog .row{justify-content:flex-end;flex-wrap:wrap;margin-top:18px}
+#driveChoose{color:#0c221b;background:var(--live);border-color:var(--live)}
+#driveChoose:hover{background:#82efcb}
 .library{display:flex;flex-direction:column;min-height:0}
 .libraryHead{display:grid;gap:12px;padding:16px;border-bottom:1px solid var(--line)}
 .libraryHead .seg button{flex:1}
@@ -431,7 +441,7 @@ body:not([data-page=live]) :is(.stage,.side){display:none}
   .toast{bottom:92px;width:max-content}
 }
 #serverName i{font-style:normal}
-@media(max-width:480px){.playerBar .row{flex-wrap:wrap}#keepClip,#downloadClip{flex:1}#clock,#serverName i{display:none}.top h1{font-size:18px}#cameraMenu{padding-right:0;gap:4px}}
+@media(max-width:480px){.playerBar .row{flex-wrap:wrap}#keepClip,#downloadClip{flex:1}#clock,#serverName i{display:none}#version{font-size:11px}.top h1{font-size:18px}#cameraMenu{padding-right:0;gap:4px}}
 @media(max-width:400px){#ptzLink{font-size:0;gap:0}}
 @media(max-width:360px){.toolbar{padding:6px 2px;gap:0}.toolbar button{padding:0 7px;gap:5px}.audioKeys button{padding:0 9px;gap:9px}}
 /* Live workspace */
@@ -622,12 +632,20 @@ img:not(.loaded){visibility:hidden}
 #timeKey span:nth-child(3),.lane .detected{--tone:#45cea0}
 #timeKey span:nth-child(4),.lane .protected{--tone:#edaf53}
 .playerBar .row{flex-wrap:wrap;container-type:inline-size}
-@container (max-width:720px){#playerTitle{display:none}}
+@container (max-width:840px){#playerTitle{display:none}}
+@container (max-width:775px){
+  #driveClip span{display:none}
+  #driveClip{padding:0;min-width:40px}
+  #keepClip{padding-inline:6px;font-size:12px}
+  .clipActions{gap:5px}
+}
 @media(max-width:1250px){.playbackAudio{flex-basis:170px}.clipActions :is(button,select,a){padding-inline:9px}}
 @media(max-width:720px){
   .playbackAudio{flex:1 0 136px;padding:0}
   .clipActions{flex:1 0 100%}
   .clipActions :is(button,a){flex:1;justify-content:center}
+  #driveClip{flex:0 0 100%;gap:7px}
+  #driveClip span{display:inline}
   #pause{padding-inline:10px}
 }
 @media(max-width:1080px){.libraryHead{max-height:none}.playerPanel{overflow:visible}}
@@ -663,6 +681,7 @@ img:not(.loaded){visibility:hidden}
 <symbol id="i-image" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 3v18M12 8h7.500M12 13h9M12 18h6"/></symbol>
 <symbol id="i-flip" viewBox="0 0 24 24"><path d="M5 9l7-6 7 6ZM5 15l7 6 7-6ZM3 12h18"/></symbol>
 <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8M5 9.500V20h5v-6h4v6h5V9.500"/></symbol>
+<symbol id="i-drive" viewBox="0 0 24 24"><path d="M7 18H6a5 5 0 0 1-.3-10A7 7 0 0 1 19 9a4.5 4.5 0 0 1-1 9h-1M12 21V10m-4 4 4-4 4 4"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></symbol>
 <symbol id="i-health" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
 <symbol id="i-drive" viewBox="0 0 24 24"><rect x="2" y="12" width="20" height="8" rx="2.5"/><path d="m2 14 3-9q.4-1 2-1h10q1.6 0 2 1l3 9M6 16h.1m3 0h.1"/></symbol>
@@ -698,7 +717,7 @@ img:not(.loaded){visibility:hidden}
 <button id="armed" hidden><svg aria-hidden="true"><use href="#i-bell"/></svg><span></span></button>
 <span class="spacer"></span>
 <button id="openChrome" title="Open this viewer in Chrome" aria-label="Open in Chrome" hidden><svg aria-hidden="true"><use href="#i-open"/></svg><span>Open in Chrome</span></button>
-<span id="date"><span></span></span><time id="clock"></time>
+<span id="version" title="CamViewer version">v{{version}}</span><span id="date"><span></span></span><time id="clock"></time>
 </header>
 <main class="stage">
 <div class="panel" id="viewer" data-tone="">
@@ -798,10 +817,45 @@ img:not(.loaded){visibility:hidden}
 <div class="healthWrap">
   <div class="healthHead">
     <h2 id="healthTitle">Camera health</h2>
+    <select id="healthCamera" aria-label="Camera to inspect"></select>
     <small id="healthTime">Reading streams…</small>
     <button id="healthRefresh" title="Refresh health" aria-label="Refresh health"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
   </div>
   <p role="status" id="healthWarning" hidden></p>
+    <section id="healthDetail" class="healthPanel" aria-label="Camera performance" hidden>
+      <div class="healthScore">
+        <div id="scoreDial"><div><strong id="scoreNumber">—</strong><small>out of 100</small></div></div>
+        <h3 id="scoreGrade">Checking</h3><small id="scoreCaption"></small>
+      </div>
+      <div id="healthMetrics"></div>
+    </section>
+    <div id="healthInsights" hidden>
+      <section class="healthPanel pulsePanel">
+        <div class="healthHead">
+          <h3>History</h3>
+          <div id="historyRange" role="group" aria-label="History range">
+            <button value="1h" aria-pressed="true">1h</button><button value="24h" aria-pressed="false">24h</button><button value="7d" aria-pressed="false">7d</button><button value="30d" aria-pressed="false">30d</button>
+          </div>
+        </div>
+        <div class="pulseControls"><select id="historyMetric" aria-label="History metric"></select><div id="historyKey"></div></div>
+        <div class="historyPlot"><canvas id="historyPlot" tabindex="0" aria-label="Camera history. Use left and right arrows to inspect samples."></canvas><small id="historyEmpty"></small></div>
+        <div id="historyReadout" aria-live="polite"></div>
+      </section>
+      <section class="healthPanel diagnosisPanel">
+        <div class="healthHead"><h3>Diagnostics</h3><span id="diagnosisCount"></span></div>
+        <div id="diagnoses"></div>
+      </section>
+    </div>
+    <section id="imageHealth" class="healthPanel" hidden>
+      <div class="healthHead"><h3>Image health</h3><button id="referenceSave" type="button">Update reference</button></div>
+      <div id="imageState"></div>
+      <div id="imageChecks"></div>
+      <p id="alignmentHint"></p>
+      <div id="referencePrompt" hidden>
+        <p>Use the current camera position as the new reference? Check the live view and the parking box first. This leaves the saved parking box and vehicle reference in place.</p>
+        <button id="confirmReference">Save current view</button> <button id="cancelReference">Cancel</button>
+      </div>
+    </section>
   <div class="healthStats">
     <section class="healthStat">
       <div><h3>Live cameras</h3><strong id="healthOnline">—</strong><small id="healthOffline"></small></div>
@@ -832,7 +886,12 @@ img:not(.loaded){visibility:hidden}
     <div class="healthLine healthColumns" aria-hidden="true"><span>Camera</span><span>Stream</span><span>Frame rate</span><span>Bitrate</span><span>Uptime</span><span>Last drop</span><span></span></div>
     <div id="healthRows"></div>
   </section>
-  <p class="note" id="healthHint">Idle cameras have no open stream. Enable “Monitor this camera” in Live → AI to keep checking a saved camera in the background.</p>
+  <details id="healthHint" class="note"><summary>How these measurements work</summary>
+  <p>Health starts at 100 and deducts points for detected stream, playback, image and storage issues. Idle cameras have no score. Missing readings are excluded. Enable “Monitor this camera” in Live → AI for background monitoring.</p>
+  <p>History samples connected and disconnected streams every 5 seconds while monitoring. Uptime is the share of samples with live video. Blank periods have no observations. Recording gaps count interruptions during writes, excluding intentional pauses between clips.</p>
+  <p>Network latency measures RTSP request and response time. Packet loss estimates missing video RTP sequence numbers after transport recovery. Display metrics come from the last visible Live view. Delay measures the video buffered ahead of playback and excludes camera capture time.</p>
+  <p>Storage days assume continuous video at the current combined bitrate with 1 GB reserved. Audio and automatic cleanup can change the estimate. Image checks use a low-resolution brightness pattern stored locally. Lighting, weather and a still scene can produce false warnings.</p>
+  </details>
 </div>
 </main>
 <main class="page" id="playbackPage" aria-labelledby="playbackTitle" hidden>
@@ -856,12 +915,13 @@ img:not(.loaded){visibility:hidden}
 <div class="clipActions">
 <select id="rate" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
 <button id="protectClip" hidden>Protect</button><button id="keepClip" hidden>Save to this device</button>
-<a class="quiet" id="downloadClip" download>Download</a></div></div>
+<a class="quiet" id="downloadClip" download>Download</a>
+<button id="driveClip" aria-label="Save to Google Drive" title="Save to Google Drive"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 18H6a5 5 0 0 1-.3-10A7 7 0 0 1 19 9a4.5 4.5 0 0 1-1 9h-1M12 21V10m-4 4 4-4 4 4"/></svg><span>Google Drive</span></button></div></div>
 </div>
 </section>
 <section class="panel library">
 <div class="libraryHead"><h2 id="playbackTitle">Playback</h2>
-<div class="seg" id="clipSource" role="group" aria-label="Recordings from"><button value="device">Device</button><button id="pcSource" value="pc" hidden>Home PC</button><button value="card">SD card</button><button value="cloud">V380 cloud</button></div>
+<div class="seg" id="clipSource" role="group" aria-label="Recordings from"><button value="device">Device</button><button id="pcSource" value="pc" hidden>Home PC</button><button value="card">SD card</button><button value="cloud">V380 cloud</button><button value="drive" title="Google Drive" aria-label="Google Drive">Drive</button></div>
 <div class="seg" id="clipFilter" role="group" aria-label="Show"><button value="all">All</button><button value="rec">Recorded</button><button value="motion">Motion</button></div>
 <div class="row" id="deviceDays"><button id="refreshPc" hidden>Refresh</button><input type="date" id="clipDay" aria-label="Day"><button id="clearDay" hidden>Any day</button></div>
 <input type="search" placeholder="Search camera or event" aria-label="Search recordings" id="searchClips">
@@ -885,6 +945,15 @@ img:not(.loaded){visibility:hidden}
 </section>
 </main>
 </div>
+<dialog id="driveDialog" aria-labelledby="driveTitle">
+  <h3 id="driveTitle">Save to Google Drive</h3>
+  <b id="driveName"></b>
+  <p id="driveInstructions"></p>
+  <button id="driveDirect" hidden>Back up directly</button>
+  <button id="driveSetup">Cloud backup settings</button>
+  <p id="driveCopyNote">The original video stays in place. Check Google Drive for sync progress.</p>
+  <div class="row"><button id="driveCancel">Cancel</button><button id="driveChoose">Choose folder</button></div>
+</dialog>
 <dialog id="features" aria-labelledby="featureTitle">
 <div class="row"><h3 id="featureTitle"></h3><span class="spacer"></span><button id="dismiss" aria-label="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
 <div id="featureBody"></div></dialog>
@@ -1028,6 +1097,10 @@ async function refresh() {
   try {
     const s = await api("/api/status");
     live = s.video === "Live";
+    const healthLink=$('.rail a[href="#health"]');
+    const flagged=live && !!s.image_flags?.length;
+    healthLink.classList.toggle("imageAlert",flagged);
+    healthLink.title=flagged?"Check image health":"Camera health";
     configured = s.configured;
     $("#reconnect").hidden = !configured;
     const ended = s.server==="v380" && s.video.includes("Sign in to V380 again");
@@ -1141,7 +1214,7 @@ $("#snapBtn").onclick = async () => {
     const a = document.createElement("a");
     a.href = "/api/snapshot?t="+Date.now(); a.download = "";
     a.click();
-    toast("Snapshot saved to Downloads");
+    toast((await r.json()).backup_error?"Snapshot saved locally. Could not queue a Drive backup.":"Snapshot saved to Downloads");
   } catch (e) { toast(e.message); }
 };
 function setRecording(on) {
@@ -1315,6 +1388,7 @@ $("#autoBtn").onclick = async () => {
 <script src="/viewer.js"></script>
 <script src="/pages.js"></script>
 <script src="/preferences.js"></script>
+<script src="/backup.js"></script>
 <script src="/camera.js"></script>
 <script src="/intercom.js"></script>
 <script src="/link.js"></script>

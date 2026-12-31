@@ -38,7 +38,7 @@ mod loader {
 #[cfg(windows)]
 mod window {
     use camviewer::app::App;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tao::event::{Event, WindowEvent};
     use camviewer::util::*;
@@ -56,7 +56,15 @@ mod window {
         let probe = beside.join(".camviewer-write-test");
         let writable = std::fs::write(&probe, b"").is_ok();
         let _ = std::fs::remove_file(probe);
-        if writable { beside } else { own }
+        let here = if writable { beside } else { own.clone() };
+        kept_folder(&here, &own.join(KEPT)).unwrap_or(here)
+    }
+    /// Names the settings folder of an older copy that this one replaced from another folder.
+    const KEPT: &str = "settings-folder.txt";
+    fn kept_folder(here: &Path, note: &Path) -> Option<PathBuf> {
+        if here.join("config.json").exists() { return None }
+        let old = PathBuf::from(std::fs::read_to_string(note).ok()?);
+        old.join("config.json").exists().then_some(old)
     }
     /// One CamViewer per settings folder. A copy kept for tests does not mix with the user's own.
     fn name(what: &str) -> windows::core::HSTRING {
@@ -70,10 +78,105 @@ mod window {
             let _keep = std::mem::ManuallyDrop::new(CreateMutexW(None, false, &name("app")));
             if GetLastError() != ERROR_ALREADY_EXISTS { return false }
             if quiet { return true }
+            match older::replace() {
+                older::Found::Closed(folder) => { keep_settings(folder); return false }
+                older::Found::Stuck => {
+                    MessageBoxW(None, windows::core::w!("An older CamViewer is still running and could not be closed.\n\nRight-click its icon next to the clock, choose Quit, then open this one again."),
+                        windows::core::w!("CamViewer"), MB_ICONWARNING);
+                    return true
+                }
+                older::Found::None => {}
+            }
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, &name("show")) { let _ = SetEvent(e); }
             true
         }
+    }
+    /// Go on with the cameras of the copy just replaced, when this program has no settings of its own yet.
+    fn keep_settings(old: Option<PathBuf>) {
+        if std::env::var_os("CAMVIEWER_DATA").is_some() { return }
+        let own = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("CamViewer");
+        let Some(old) = old.filter(|o| o.join("config.json").exists()) else { return };
+        if let Some(text) = old.to_str() { let _ = std::fs::create_dir_all(&own).and_then(|_| std::fs::write(own.join(KEPT), text)); }
+    }
+    /// An update opened while an older CamViewer still runs: that one makes way.
+    mod older {
+        use std::path::{Path, PathBuf};
+        use windows::{core::*, Win32::{Foundation::*, Storage::FileSystem::*, System::Threading::*, UI::{Shell::*, WindowsAndMessaging::*}}};
+        pub type Version = (u16, u16, u16);
+        pub enum Found { None, Closed(Option<PathBuf>), Stuck }
+
+        pub fn own() -> Version {
+            let mut n = env!("CARGO_PKG_VERSION").split('.').map(|p| p.parse().unwrap_or(0));
+            (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0))
+        }
+        /// Zeros for a program that names no version.
+        pub fn version(file: &Path) -> Version {
+            let name = HSTRING::from(file);
+            unsafe {
+                let size = GetFileVersionInfoSizeW(&name, None);
+                let mut data = vec![0u8; size as usize];
+                if size == 0 || GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).is_err() { return (0, 0, 0) }
+                let (mut at, mut length) = (std::ptr::null_mut(), 0);
+                if !VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut at, &mut length).as_bool()
+                    || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() { return (0, 0, 0) }
+                let v = at.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+                ((v.dwFileVersionMS >> 16) as u16, v.dwFileVersionMS as u16, (v.dwFileVersionLS >> 16) as u16)
+            }
+        }
+        /// Tests name the only program they may close, so they never touch the user's own.
+        fn allowed(id: u32) -> bool {
+            std::env::var_os("CAMVIEWER_DATA").is_none() || std::env::var("CAMVIEWER_REPLACE").is_ok_and(|t| t.parse() == Ok(id))
+        }
+        pub fn replace() -> Found {
+            let mut last = None;
+            // Each running CamViewer has one hidden window for its icon next to the clock.
+            while let Ok(window) = unsafe { FindWindowExW(None, last, w!("CamViewerTray"), None) } {
+                last = Some(window);
+                let mut id = 0;
+                unsafe { GetWindowThreadProcessId(window, Some(&mut id)); }
+                if id == 0 || id == std::process::id() || !allowed(id) { continue }
+                let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, id) }) else { continue };
+                let found = unsafe { close(window, process) };
+                unsafe { let _ = CloseHandle(process); }
+                if !matches!(found, Found::None) { return found }
+            }
+            Found::None
+        }
+        unsafe fn close(window: HWND, process: HANDLE) -> Found {
+            let (mut path, mut size) = ([0u16; 1024], 1024);
+            if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut size).is_err() { return Found::None }
+            let file = PathBuf::from(String::from_utf16_lossy(&path[..size as usize]));
+            if version(&file) >= own() { return Found::None }
+            // Every version finishes its recordings when Windows says it is shutting down. End it only after that.
+            if SendMessageTimeoutW(window, WM_ENDSESSION, WPARAM(1), LPARAM(0), SMTO_NORMAL, 20_000, None).0 == 0 { return Found::Stuck }
+            let icon = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: window, uID: 1, ..Default::default() };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
+            let _ = TerminateProcess(process, 0);
+            if WaitForSingleObject(process, 10_000) != WAIT_OBJECT_0 { return Found::Stuck }
+            Found::Closed(file.parent().map(PathBuf::from))
+        }
+    }
+    #[test]
+    fn reads_versions_of_programs() {
+        assert_eq!(older::version(&std::env::current_exe().unwrap().with_file_name("missing.exe")), (0, 0, 0));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("notepad.exe");
+        assert!(older::version(&system).0 >= 6);
+        assert!(older::own() > (1, 9, 3));
+    }
+    #[test]
+    fn keeps_the_settings_of_a_replaced_copy() {
+        let root = std::env::temp_dir().join(format!("camviewer-kept-{}", hex(&random::<4>())));
+        let (new, old, note) = (root.join("new"), root.join("old"), root.join("note.txt"));
+        for f in [&new, &old] { std::fs::create_dir_all(f).unwrap() }
+        assert_eq!(kept_folder(&new, &note), None);
+        std::fs::write(&note, old.to_str().unwrap()).unwrap();
+        assert_eq!(kept_folder(&new, &note), None);               // the old folder has nothing to go on with
+        std::fs::write(old.join("config.json"), "{}").unwrap();
+        assert_eq!(kept_folder(&new, &note), Some(old));
+        std::fs::write(new.join("config.json"), "{}").unwrap();
+        assert_eq!(kept_folder(&new, &note), None);               // its own settings come first
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// Wait for a second start of the program, and show the window then.
     fn listen(send: EventLoopProxy<String>) {
@@ -175,6 +278,52 @@ mod window {
         a[2].min(b[2]).saturating_sub(a[0].max(b[0])) > 16 &&
         a[3].min(b[3]).saturating_sub(a[1].max(b[1])) > 16
     }
+    fn class(window: windows::Win32::Foundation::HWND) -> String {
+        let mut name = [0u16; 80];
+        let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(window, &mut name) } as usize;
+        String::from_utf16_lossy(&name[..len])
+    }
+    /// The program's file name in small letters, or nothing when Windows does not tell.
+    fn program(id: u32) -> String {
+        use windows::{core::PWSTR, Win32::{Foundation::CloseHandle, System::Threading::*}};
+        let (mut path, mut size) = ([0u16; 1024], 1024);
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return String::new() };
+            let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut size).is_ok();
+            let _ = CloseHandle(process);
+            if !found { return String::new() }
+        }
+        String::from_utf16_lossy(&path[..size as usize]).rsplit('\\').next().unwrap_or_default().to_lowercase()
+    }
+    /// The taskbar, hidden icons, Start, search, quick settings, calendar and the like come and go over
+    /// the viewer without the user turning to another app. Of Explorer only its folder windows are an app.
+    fn part_of_windows(program: &str, class: &str) -> bool {
+        match program {
+            "explorer.exe" => !matches!(class, "CabinetWClass" | "ExploreWClass" | "ApplicationFrameWindow"),
+            "shellhost.exe" | "shellexperiencehost.exe" | "startmenuexperiencehost.exe" | "searchhost.exe" | "searchapp.exe" | "searchui.exe" |
+            "textinputhost.exe" | "widgetboard.exe" | "widgets.exe" | "microsoftstartfeedprovider.exe" | "lockapp.exe" => true,
+            _ => matches!(class, "" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" |
+                "TopLevelWindowForOverflowXamlIsland" | "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "#32768" | "tooltips_class32"),
+        }
+    }
+    #[test]
+    fn windows_own_popups_are_not_other_apps() {
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+        for (p, c) in [("explorer.exe", "TopLevelWindowForOverflowXamlIsland"), ("explorer.exe", "Windows.UI.Core.CoreWindow"), ("explorer.exe", "Shell_TrayWnd"),
+            ("shellhost.exe", "Windows.UI.Core.CoreWindow"), ("startmenuexperiencehost.exe", "Windows.UI.Core.CoreWindow"), ("searchhost.exe", "Windows.UI.Core.CoreWindow"),
+            ("", "TopLevelWindowForOverflowXamlIsland"), ("whatsapp.exe", "#32768")] { assert!(part_of_windows(p, c), "{p} {c}") }
+        for (p, c) in [("explorer.exe", "CabinetWClass"), ("chrome.exe", "Chrome_WidgetWin_1"), ("applicationframehost.exe", "ApplicationFrameWindow"), ("notepad.exe", "Notepad"), ("", "Notepad")] {
+            assert!(!part_of_windows(p, c), "{p} {c}")
+        }
+        // The real windows of this computer, where it has them.
+        for name in [w!("TopLevelWindowForOverflowXamlIsland"), w!("Shell_TrayWnd")] {
+            let Ok(found) = (unsafe { FindWindowW(name, None) }) else { continue };
+            let mut id = 0;
+            unsafe { GetWindowThreadProcessId(found, Some(&mut id)); }
+            println!("{} {}", program(id), class(found));
+            assert!(program(id) == "explorer.exe" && part_of_windows(&program(id), &class(found)));
+        }
+    }
     // WebView2 moves keyboard focus between child windows. Check the actual
     // foreground application instead of treating every blur as an app switch.
     fn covering_app(window: &Window) -> Option<isize> {
@@ -188,13 +337,7 @@ mod window {
             let mut pid = 0;
             GetWindowThreadProcessId(top, Some(&mut pid));
             if pid == 0 || pid == std::process::id() { return None }
-            let mut name = [0u16; 80];
-            let len = GetClassNameW(top, &mut name) as usize;
-            if matches!(String::from_utf16_lossy(&name[..len]).as_str(),
-                "" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" |
-                "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow" | "#32768" | "tooltips_class32") {
-                return None;
-            }
+            if part_of_windows(&program(pid), &class(top)) { return None }
             let bounds = |hwnd| {
                 let mut r = RECT::default();
                 GetWindowRect(hwnd, &mut r).ok()?;
@@ -551,7 +694,7 @@ mod window {
                     "screens" => { dragged=false; screens=Some(Instant::now()); },
                     "fullscreen" => window.set_fullscreen(Some(Fullscreen::Borderless(None))),
                     "window" => window.set_fullscreen(None),
-                    "pip-watch" => cover.reset(app.pip_on_minimize()),
+                    "pip-watch" => cover.reset(app.pip_on_cover()),
                     "pip-pause" => cover.reset(false),
                     "pip-on" => if before.is_none() { before = Some(shrink(&window, app.pip_place(), false).0); (opened, moved) = (pip_place(&window), None) },
                     "auto-pip" if before.is_none() && minimized(&window) && app.pip_on_minimize() => {
@@ -608,7 +751,7 @@ mod window {
                 _ => {}
             }
             if cover.check(view.is_some() && before.is_none() && !quit, Instant::now(), || covering_app(&window)) {
-                cover.reset(app.pip_on_minimize());
+                cover.reset(app.pip_on_cover());
                 if cover.enabled {
                     if let Some(page) = &view {
                         let _ = page.evaluate_script("window.desktopPip?.(true)");

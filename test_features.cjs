@@ -33,9 +33,9 @@ const server=net.createServer(socket=>{
  if(disconnected)return socket.destroy();
  feeds.add(socket);
  socket.on("close",()=>feeds.delete(socket));
- let inc="",interval,n=0,j=0,seq=0,clearFrame=false;
+ let inc="",interval,n=0,j=0,seq=[0,0],clearFrame=false;
  const send=(ch,mark,data,time)=>{
-   const b=Buffer.alloc(16);b[0]=36;b[1]=ch;b.writeUInt16BE(data.length+12,2);b[4]=128;b[5]=96+ch/2+(mark?128:0);b.writeUInt16BE((seq++)%65536,6);b.writeUInt32BE(time,8);socket.write(Buffer.concat([b,data]));
+   const b=Buffer.alloc(16);b[0]=36;b[1]=ch;b.writeUInt16BE(data.length+12,2);b[4]=128;b[5]=96+ch/2+(mark?128:0);b.writeUInt16BE((seq[ch/2]++)%65536,6);b.writeUInt32BE(time,8);b.writeUInt32BE(ch+1,12);socket.write(Buffer.concat([b,data]));
  };
  function tick(){
   if(n%12===0 && departed)clearFrame=true;
@@ -120,6 +120,11 @@ let browser,engine;
  }
  const shot=async name=>page.screenshot({path:path.join(work,name+".png")});
  const click=id=>page.click("#"+id);
+ if(process.env.DRIVE_TEST){
+   await require("./test_drive.cjs")({page,click,folder,first,work,api,shot});
+   assert.deepEqual(errors,[]);
+   return;
+ }
  if(process.env.PLAYBACK_AUDIO_TEST){
    await require("./test_playback_audio.cjs")({page,click,folder,first,work});
    assert.deepEqual(errors,[]);

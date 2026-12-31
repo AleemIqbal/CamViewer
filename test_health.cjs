@@ -5,7 +5,7 @@ module.exports=async ({page,click,shot,api,folder,run,depart,disconnect})=>{
     let state;
     for(let attempt=0;attempt<110;attempt++){
       state=await api(endpoint);
-      if(test(state))return;
+      if(test(state))return state;
       await page.waitForTimeout(200);
     }
     assert.fail("Timed out at "+endpoint+" ("+(state.parking||state.motion?.error||"no event")+")");
@@ -42,6 +42,26 @@ module.exports=async ({page,click,shot,api,folder,run,depart,disconnect})=>{
   await page.waitForSelector('#parkingStatus.armed',{timeout:22000});
   assert.equal((await api("/api/analytics")).options.parked_view.length,192);
   await shot("parking");
+  const sample=data=>data.cameras.find(c=>c.active).stream;
+  const checks=await until("/api/health?range=1h",d=>{
+    const s=sample(d);
+    return s.image?.reference && s.display>0 && s.latency!=null && s.loss!=null && d.history?.summary?.fps>0;
+  });
+  const measured=sample(checks);
+  assert(measured.delay>=0 && measured.dropped>=0 && measured.fps>0);
+  assert.equal(measured.loss,0);
+  assert(measured.score<=100 && measured.score>=0);
+  assert(measured.days>0);
+  assert(measured.image.saved);
+  assert.equal(checks.history.points.length,60);
+  assert(!JSON.stringify(checks).includes('"pixels"'));
+  await api("/api/health/reference",{id:checks.history.id});
+  for(const [range,n] of [["24h",96],["7d",168],["30d",120]]){
+    const report=await api("/api/health?range="+range);
+    assert.equal(report.history.points.length,n);
+    assert(report.history.summary.uptime>0);
+  }
+  console.log("Measured FPS, renderer, RTSP, recording forecast, reference and all history ranges passed.");
   if(process.env.HEALTH_PREVIEW){
     // Give the simulated cameras time to fill the chart for the README.
     await page.click('a[href="#health"]');
@@ -57,6 +77,9 @@ module.exports=async ({page,click,shot,api,folder,run,depart,disconnect})=>{
   }
   depart();
   await until("/api/status",s=>s.motion.saving);
+  const recorded=await until("/api/health",d=>sample(d).written>0 && sample(d).image.flags.includes("blocked"));
+  assert(sample(recorded).issues.includes("blocked"));
+  console.log("Recording frame rate and simulated camera obstruction passed.");
   assert(!(await api("/api/status")).motion.siren);
   await page.click('a[href="#health"]');
   await page.waitForSelector('#healthRows [data-state="Live"]');
@@ -67,6 +90,11 @@ module.exports=async ({page,click,shot,api,folder,run,depart,disconnect})=>{
   assert(cameras.find(c=>c.active).stream.bits.some(n=>n>0));
   assert(!JSON.stringify(cameras).includes("rtsp://"));
   await page.waitForFunction(()=>document.querySelector("#healthFree").textContent!=="—");
+  await page.waitForSelector('#imageChecks [data-status="attention"]');
+  assert.equal(await page.locator("#healthMetrics button").count(),12);
+  await page.click('#historyRange [value="7d"]');
+  await page.waitForFunction(()=>document.querySelector("#historyReadout").textContent.includes("7d"));
+  await page.selectOption("#historyMetric","latency");
   await shot("health");
   await page.selectOption("#healthFilter","idle");
   assert.equal(await page.locator("#healthRows .healthLine").count(),1);
@@ -91,6 +119,7 @@ module.exports=async ({page,click,shot,api,folder,run,depart,disconnect})=>{
   await page.click('a[href="#health"]');
   disconnect(true);
   await until("/api/health",s=>s.cameras.filter(c=>c.stream?.lost!=null && c.stream.state==="Offline").length===2);
+  await until("/api/health?range=1h",d=>d.history.summary?.drops>=1);
   await page.selectOption("#healthFilter","issues");
   await click("healthRefresh");
   await page.waitForSelector('#healthRows [data-state="Offline"]');

@@ -41,6 +41,33 @@ pub mod vault {
 
 static APP: OnceLock<Option<(Arc<App>, String)>> = OnceLock::new();
 
+pub fn drive_wifi()->bool {
+    let Some((vm,engine))=JAVA.get() else{return false};
+    let Ok(mut env)=vm.attach_current_thread() else{return false};
+    let class:&JClass=engine.as_obj().into();
+    env.call_static_method(class,"driveWifi","()Z",&[]).and_then(|v|v.z()).unwrap_or_else(|_|{let _=env.exception_clear();false})
+}
+pub fn drive_token(account:&str,old:&str)->Option<String>{
+    let (vm,engine)=JAVA.get()?;
+    let mut env=vm.attach_current_thread().ok()?;
+    let class:&JClass=engine.as_obj().into();
+    let name=env.new_string(account).ok()?;
+    let previous=env.new_string(old).ok()?;
+    let result=env.call_static_method(class,"driveToken","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        &[(&name).into(),(&previous).into()]).and_then(|v|v.l());
+    let Ok(raw)=result else {let _=env.exception_clear();return None};
+    if raw.is_null(){return None}
+    let token=JString::from(raw);
+    let text:String=env.get_string(&token).ok()?.into();
+    Some(text)
+}
+#[no_mangle]
+pub extern "system" fn Java_com_camviewer_app_Engine_driveLogin(mut env:JNIEnv,_:JClass,nonce:JString,token:JString){
+    let Ok(nonce)=env.get_string(&nonce).map(String::from) else{return};
+    let Ok(token)=env.get_string(&token).map(String::from) else{return};
+    if let Some(Some((app,_)))=APP.get(){app.drive.android_login(token,&nonce)}
+}
+
 pub fn recording_roots() -> Vec<std::path::PathBuf> {
     fn query() -> Option<String> {
         let (vm, engine)=JAVA.get()?;

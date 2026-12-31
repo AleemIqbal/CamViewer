@@ -94,3 +94,95 @@
   #healthHint{font-size:12px}
 }
 @media(max-width:380px){#healthTime{font-size:0}.rail{padding-inline:4px}.rail a,.rail button{font-size:10px}.healthStat h3{font-size:10px}.healthStat strong{font-size:19px}}
+.rail a.imageAlert{position:relative}
+.rail a.imageAlert:after{content:"";position:absolute;background:var(--active);border:2px solid var(--panel);border-radius:50%;height:8px;width:8px;top:8px;right:22%}
+#healthCamera{max-width:34%;min-width:0;min-height:36px;padding:0 12px}
+#healthDetail{display:grid;grid-template-columns:minmax(190px,19%) minmax(0,1fr);overflow:hidden}
+.healthScore{background:radial-gradient(ellipse at 45% 10%,color-mix(in srgb,var(--rating) 10%,transparent),transparent 88%);padding:20px 10px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:4px}
+#scoreDial{width:142px;aspect-ratio:1;display:grid;border-radius:50%;padding:9px;background:conic-gradient(var(--rating) var(--points),#33424c 0);margin-bottom:10px}
+#scoreDial>div{border-radius:50%;background:#141d21;display:flex;flex-direction:column;justify-content:center;align-items:center}
+#scoreDial strong{font:600 46px/1 var(--display);margin:2px 0}
+#scoreDial small,#scoreCaption{font-size:12px}
+#scoreGrade{color:var(--rating);font-size:18px}
+#healthMetrics{display:grid;background:var(--line);grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;border-left:1px solid var(--line)}
+.healthMetric{display:grid;gap:4px;justify-content:start;justify-items:start;text-align:left;background:var(--panel);border:0;border-radius:0;padding:13px 12px 13px clamp(12px,1.35vw,24px);font-weight:500}
+.healthMetric:focus-visible{outline-offset:-3px}
+.healthMetric span{font-size:13px;color:#d9e3ec;line-height:1.3}
+.healthMetric b{font:600 25px/1.1 var(--display);letter-spacing:-.25px}
+.healthMetric i{font:500 13px/1 "Segoe UI",sans-serif;color:var(--muted);margin-left:5px}
+.healthMetric small{font-size:11.5px;line-height:1.3;color:#9aabb6}
+.healthMetric span:before,#imageChecks span:before,#historyKey span:before{display:inline-block;content:"";margin:0 7px 2px 0;width:6px;height:6px;border-radius:50%;background:var(--lineColor,#657888)}
+#healthPage [data-status=ok]{--lineColor:var(--live)}
+#healthPage [data-status=attention]{--lineColor:var(--active)}
+#healthPage .attention,.healthMetric[data-status=attention] b{color:var(--active)}
+.healthMetric[data-status=empty] b{color:#8496a4}
+#healthInsights{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(300px,1fr);gap:16px}
+.pulsePanel,.diagnosisPanel,#imageHealth{padding:18px 22px;min-width:0}
+#historyRange{display:flex;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:3px;gap:2px}
+#historyRange button{background:transparent;min-height:29px;font-size:12px;color:var(--muted);padding:0 12px;border:0;border-radius:6px}
+#historyRange button[aria-pressed=true]{color:var(--live);background:#56dbab1c}
+#historyRange button:hover{background:var(--hover);color:var(--text)}
+.pulseControls,#historyKey{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.pulseControls{margin:11px 0 8px;justify-content:space-between}
+#historyKey{font-size:12px;color:#dce5eb}
+#historyMetric,#referenceSave,#referencePrompt button{font-size:13px;padding:0 10px;min-height:33px}
+.historyPlot{position:relative;height:160px}
+#historyPlot{width:100%;height:100%;position:absolute;cursor:crosshair;touch-action:pan-y}
+#historyEmpty{position:absolute;top:40%;left:12%;width:76%;text-align:center;pointer-events:none;background:#151b20ec;border-radius:8px;padding:6px}
+#historyReadout,#imageState,#alignmentHint,#referencePrompt{font-size:13px;color:var(--muted);margin-top:10px}
+#historyReadout{min-height:20px}
+.diagnosisPanel{display:flex;flex-direction:column}
+#diagnosisCount{font-size:12px;padding:4px 9px;border-radius:8px;color:var(--live);background:#56dbab10}
+#diagnosisCount.attention{background:#ffba5914}
+#diagnoses{margin-top:12px;overflow-y:auto;max-height:234px;scrollbar-width:thin}
+#diagnoses div{padding:12px 8px 12px 15px;position:relative;border-top:1px solid var(--line)}
+#diagnoses div:before{content:"";position:absolute;left:0;top:19px;width:6px;height:6px;background:var(--live);border-radius:50%}
+.diagnosisPanel:has(.attention) #diagnoses div:before{background:var(--active)}
+#diagnoses b{font-size:14px;font-weight:600}
+#diagnoses p{color:var(--muted);font-size:13px;margin-top:4px;line-height:1.55;overflow-wrap:anywhere}
+#imageChecks{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+#imageChecks span{font-size:13px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:#0d111450}
+#imageChecks [data-status=attention]{color:var(--active);background:#ffba5910;border-color:#ffba5955}
+#imageChecks [data-status=empty]{color:var(--muted)}
+#referencePrompt{border-top:1px solid var(--line);padding-top:12px}
+#referencePrompt p{margin-bottom:10px}
+#healthHint summary{cursor:pointer;font-weight:600;color:var(--text)}
+#healthHint p{max-width:96ch;margin-top:10px}
+@media(max-width:1080px){
+  #healthInsights{grid-template-columns:minmax(0,1fr);gap:12px}
+  #healthMetrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+  #healthDetail{grid-template-columns:170px minmax(0,1fr)}
+  #scoreDial{width:120px}
+  #scoreDial strong{font-size:39px}
+  .healthMetric{padding:11px}
+}
+@media(max-width:720px){
+  #healthTime{display:none}
+  #healthCamera{max-width:38%;font-size:12px;padding:0 5px}
+  #healthDetail{display:block}
+  .healthScore{padding:12px 16px;display:grid;grid-template-columns:auto 1fr;text-align:left;column-gap:16px;row-gap:0}
+  #scoreDial{width:75px;grid-row:1/3;align-self:center;margin:0;padding:5px}
+  #scoreDial strong{font-size:26px}
+  #scoreDial small{font-size:10px}
+  #scoreCaption{align-self:start}
+  #scoreGrade{align-self:end}
+  #healthMetrics{border:0;border-top:1px solid var(--line)}
+  .healthMetric{padding:11px 8px;gap:5px;align-content:start}
+  .healthMetric b{font-size:21px}
+  .healthMetric i,.healthMetric small{font-size:11px}
+  .healthMetric span{font-size:12px}
+  .pulsePanel,.diagnosisPanel,#imageHealth{padding:14px}
+  #historyRange button{padding:0 8px;min-height:32px}
+  #historyReadout,#imageState,#alignmentHint{font-size:12px}
+  #imageChecks{gap:6px}
+  #imageChecks span{font-size:12px;padding:6px 8px}
+  .pulseControls{gap:8px}
+}
+@media(max-width:470px){
+  #healthMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .healthMetric{padding:10px 12px}
+  #historyRange button{padding:0 7px}
+  .healthWrap>.healthHead{flex-wrap:wrap}
+  #historyKey{font-size:11px}
+  #referenceSave{font-size:12px;padding-inline:7px}
+}

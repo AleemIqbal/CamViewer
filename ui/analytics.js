@@ -178,7 +178,7 @@ function build(s){
     }});
     controls.append(make("output",{id:"parkingStatus",textContent:s.parking}),
       parkingEditor(o.zone,zone=>change("zone",zone,manual)),
-      note("Drag the box and its corners around one parking space. Wait for Armed. A blocked view or poor lighting can cause a false alert."),
+      note("Drag the box around one parking space. Wait for Armed. Check Health → Image health for alignment. If the camera shifts, restore the view or verify the box before updating the reference."),
       reference,
       note(manual?"Watching for changes to your saved view. Moving the box or turning this rule off clears the reference.":"For a covered vehicle, save the occupied view to watch for changes instead of recognizing a car or motorcycle."),
       seconds("missing",3,20),

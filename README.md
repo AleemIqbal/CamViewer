@@ -49,6 +49,25 @@ V380's own routes play H.264 and H.265 (`src/mp4.rs`) without re-encoding; over 
 
 Grid (`ui/grid.js`, `/api/grid`) shows all cameras at once in one connection: saved cameras with their small picture (`ch00_1`), and V380 cameras that are not matched with a saved one. Choose **Edit layout** to drag cameras or resize them from a corner. Layouts are saved separately for narrow and wide screens. With the keyboard, use arrows to reorder tiles and Shift + arrows to resize them.
 
+### Direct Google Drive backup
+
+Open **Settings → Cloud backup** to connect a Google account without a Drive sync app, choose events, set an upload schedule and monitor the queue. **Playback → Drive** lets you search, play and download video backups. Automatic backup is opt-in. Sign in with your Google account. If you build CamViewer yourself, register its Google OAuth clients first. Follow the [setup and backup guide](GOOGLE-DRIVE.md).
+
+![Direct backup settings with simulated readings](assets/cloud-backup.png)
+
+Use `cargo test --lib drive::` for the local server and queue tests. Run `DRIVE_TEST=1 node test_features.cjs` with the integration setup below to check the sign-in screen, settings, upload controls and cloud playback using local fixtures.
+
+### Save a recording with the folder picker
+
+Select a video in **Playback** and choose **Google Drive** beside **Download**. On smaller windows look for the cloud with an up arrow. The app copies the selected MP4 and leaves the original in place, even if **Auto-next** starts another clip.
+
+![Google Drive beside Download in the playback controls](assets/playback-drive.png)
+
+- On Windows, install and sign in to Google Drive for desktop. Click **Choose folder** and select a folder under **Google Drive → My Drive**. Choosing an ordinary folder saves a local copy only.
+- On Android, install Google Drive and sign in. Tap **Choose location**, open the file picker's location menu, select your Drive account and folder, then tap **Save**.
+
+Wait for the copy to finish. Check Google Drive for upload progress and available space. Drive handles sign-in and syncing. CamViewer exports one selected recording at a time and never needs your Google password.
+
 ### Playback sound
 
 Open **Playback** and select a recording. Use the speaker button next to the playback volume slider to mute or restore sound. Drag the slider from 0% to 100%, or focus it and use the arrow keys. The app remembers the level and mute setting for this player, including when **Auto-next** starts another clip. This works with audio tracks in device, Home PC, SD card and cloud recordings. Playback volume leaves the saved files, live audio and camera speaker unchanged.
@@ -77,9 +96,9 @@ Custom alarms repeat over the Speak channel. A compatible two-way camera and a r
 
 ### Automatic picture-in-picture
 
-Enable **Settings → App → Automatic picture-in-picture**. This uses the existing “Picture-in-picture on minimize” preference and is off by default.
+On Windows, **Settings → App** has two switches: **Picture-in-picture when minimized** and **Picture-in-picture when covered**, for when another app covers CamViewer. Use either or both. On Android, there is one: **Automatic picture-in-picture**. All are off by default. If you turned on the single Windows switch of an earlier version, both start on.
 
-On Windows, leave **Live** open and bring another app over the viewer. The camera glides into its saved position and size over 220 ms while the new app keeps focus. Turning off animation effects in Windows skips the glide. A window beside CamViewer or on another monitor won't trigger it. Minimizing CamViewer also opens the small window. To return, click **Full app**, double-click the picture, or press **Esc** with the small window focused.
+With **Picture-in-picture when covered** on, leave **Live** open and bring another app over the viewer. The camera glides into its saved position and size over 220 ms while the new app keeps focus. Turning off animation effects in Windows skips the glide. A window beside CamViewer or on another monitor won't trigger it, nor will Windows' own pop-ups such as Start, hidden icons or quick settings. With the other switch, minimizing CamViewer opens the small window. To return, click **Full app**, double-click the picture, or press **Esc** with the small window focused.
 
 On Android, allow picture-in-picture for CamViewer in system settings, then switch apps or go Home from **Live**. CamViewer gives Android the location of the video to start the transition. Use the phone's expand control to return.
 
@@ -89,9 +108,19 @@ Run `cargo test --bin CamViewer` on Windows to check overlap, timing, focus and 
 
 ### Camera health
 
-Open **Health** to see live, connecting, stalled, offline and idle cameras. The dashboard reads current streams every two seconds. It leaves idle cameras disconnected. Select the arrow on a camera to open Live. Use **Needs attention** to find recording errors, lost connections and stalled streams. A stall means no new video frame has arrived for at least five seconds. Uptime and the last unexpected drop refer to this app's stream session. Switching cameras or restarting the app can reset these readings.
+Open **Health** and choose a camera. The dashboard refreshes every two seconds and leaves idle cameras disconnected. The score starts at 100 and falls when the app detects problems. Open **Diagnostics** for likely causes and checks to try. The camera list below includes **Needs attention** and an arrow to open Live. A stall means no new video frame has arrived for at least five seconds.
 
-The graph shows measured video data received each second over the last minute. Gaps mean there were no samples. Per-camera bitrate averages up to five recent seconds. **24-hour estimate** projects the combined live video rate over a day, excluding audio and file overhead. For example, a steady 2 Mbps stream uses about 21.6 GB per day. The estimate does not start a recording. The app currently saves manual recordings and event clips on the PC. A camera's SD card settings are separate.
+![Camera health dashboard with simulated readings](assets/advanced-health.png)
+
+Compare the three frame rates under **History**. Low incoming FPS can point to camera settings, poor lighting or a weak connection. If incoming FPS stays steady while displayed FPS falls, check decoder and graphics load. If recording FPS falls, check the recording drive. Recording gaps count interruptions during recording, including write failures. The time between separate motion clips is expected.
+
+Choose **1h**, **24h**, **7d** or **30d** to see readings grouped by minute, 15 minutes, hour or six hours respectively. Choose a metric and tap or point to a time on the chart, or focus the chart and use the left and right arrows. CamViewer samples active streams every five seconds and keeps up to 30 days of local summaries in `camera-health`. History starts when monitoring begins. Uptime measures the percentage of observed samples with live video. Idle cameras and time with the app closed contribute no samples.
+
+Some readings need an active feature. Leave **Live** visible for a few seconds to measure displayed FPS, skipped frames and video delay. Delay estimates the player's buffered video. Recording FPS counts frames successfully written during a recording. AI time appears after a detection run. On RTSP streams, latency includes the camera's response time and packet loss estimates missing video sequence numbers after network recovery. A dash means no measurement is available. Storage remaining projects continuous video at the combined current bitrate, reserving 1 GB and excluding audio and file overhead.
+
+**Image health** learns a small 40 × 28 grayscale reference locally after four suitable samples. It checks for persistent blur or a dirty lens, movement, obstruction, darkness, a frozen picture, glare and unusual changes. A still scene or changing light can trigger a warning. Inspect **Live** before acting. If you intentionally re-aimed the camera, check the parking box in **Live → AI** and use **Health → Update reference → Save current view**. A detected shift in the background pauses parking verification to reduce false departure alarms. Check the box and saved parked view again before relying on alerts.
+
+The combined bandwidth graph shows video data received each second over the last minute. Per-camera bitrate averages up to five recent seconds. **24-hour estimate** projects the combined live video rate over a day. For example, a steady 2 Mbps stream uses about 21.6 GB per day. The estimate does not start a recording. The app currently saves manual recordings and event clips on the PC. A camera's SD card settings are separate.
 
 ### Labels, heatmap and parking
 
@@ -104,7 +133,7 @@ Turn on **Activity heatmap**, then leave the live picture open while someone mov
 3. Wait for **Armed**. Set **Missing for (seconds)** between 3 and 20. When the vehicle leaves its position or the saved view changes for that long, the app saves a protected clip under **Events → Possible theft**. Up to 20 MB of compressed video is buffered per armed camera to help capture the departure. Review and unprotect old clips to reclaim space. The detector can rearm once a parked vehicle or the saved view is confirmed again.
 4. Turn on **Background alerts** for notifications on the device doing the monitoring. Select **Monitor this camera** for continued monitoring while viewing other cameras on Local Network or PC Pair. Keep CamViewer running. Changing streams or reconnecting requires a fresh confirmation. A blocked view, lighting changes and legitimate departures can trigger alerts. A missed detection or a gap in coverage can hide a departure. The rule cannot establish theft or identify the owner. It does not activate the siren.
 
-Use `HEALTH_TEST=1 node test_features.cjs` in the integration setup below to check the dashboard, labels, heatmap controls and a simulated change to a saved parking view. The test checks the protected event and decodes its video with FFmpeg.
+Run `node test_diagnostics.cjs` to check the dashboard with sample history across six screen sizes. Use `HEALTH_TEST=1 node test_features.cjs` in the integration setup below to check frame rates, connection recovery, obstruction, labels, heatmap controls and a simulated change to a saved parking view. The test checks the protected event and decodes its video with FFmpeg.
 
 ### AI, recording and playback
 
@@ -140,7 +169,7 @@ Build from this folder in Git Bash:
 - Windows: `source tools/env.sh && cargo build --release` gives `target/release/CamViewer.exe`
 - Android: `bash build-android.sh` gives `target/apk/CamViewer.apk`
 
-Local builds need Rust (GNU toolchain), the Android tools in `~/android-sdk`, and a JDK.
+Local builds need Rust (GNU toolchain), the Android tools in `~/android-sdk`, and a JDK. The Android build was tested on JDK 25 with Android SDK 36. The first run downloads and verifies Gradle 9.1.0 under `target` and resolves Google Play services for authorization. Keep the APK signing key to install updates and retain the registered Android OAuth fingerprint.
 
 Keep `android/signing.keystore` and `android/signing.pass` private and backed up. Phones accept an update only when it is signed with the same key.
 

@@ -1,4 +1,10 @@
 target/
+android/.gradle/
+android/build/
+google-drive.bin*
+drive-pending/
+camera-health/
+client_secret*.json
 
 # Local credentials and signing material
 android/signing.*

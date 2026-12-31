@@ -62,6 +62,18 @@ module.exports=async({page,click,folder,first,work})=>{
     if(width===390){await click("playbackMute");await check(0,true)}
   }
   console.log("Playback control layout passed from 320 to 1920 pixels.");
+  const requests=[];
+  await page.route("**/api/drive/export",r=>{
+    requests.push(r.request().postDataJSON());
+    return r.fulfill({json:{file:"test.mp4"}});
+  });
+  await click("driveClip");
+  assert.match(await page.textContent("#driveInstructions"),/Drive for desktop/);
+  await click("driveCancel");
+  assert.equal(requests.length,0);
+  await click("driveClip");await click("driveChoose");
+  await page.waitForSelector("#driveClip:enabled");
+  assert.deepEqual(requests,[{name:second,pc:false}]);
   // Simulate the other recording sources with the same local audio fixture.
   // No account, paired PC or SD card is needed.
   const card="card_main_1798103535000_0_4_1.mp4",cloud="cloud_1_0_20261224_091215_1.mp4";
@@ -83,11 +95,20 @@ module.exports=async({page,click,folder,first,work})=>{
       return p.currentSrc.includes(n) && !p.paused && p.currentTime>.1;
     },name.replace(/^pc:/,""));
     await check(0,true);
+    await click("driveClip");await click("driveChoose");
+    await page.waitForSelector("#driveClip:enabled");
+    assert.deepEqual(requests.at(-1),{name:name.replace(/^pc:/,""),pc:name.startsWith("pc:")});
     await click("playbackMute");
     await check(50);
     await click("playbackMute");
     await check(0,true);
   }
+  await page.evaluate(()=>{window.phone={saveDrive:(name,pc)=>{window.exported=[name,pc];window.driveExportDone("cancelled")}}});
+  await click("driveClip");
+  assert.match(await page.textContent("#driveInstructions"),/file picker/);
+  await click("driveChoose");
+  assert.deepEqual(await page.evaluate(()=>window.exported),[first,true]);
+  console.log("Google Drive export, cancellation, source selection and Android picker bridge passed.");
   assert(fs.readFileSync(path.join(folder,first)).equals(fs.readFileSync(path.join(folder,second))));
   console.log("SD, cloud and Home PC playback kept mute and restored volume. Clip bytes unchanged.");
 };

@@ -1,0 +1,26 @@
+plugins { id 'com.android.application' version '8.11.1' }
+layout.buildDirectory.set(file('../target/android-ui'))
+android {
+    namespace 'com.camviewer.app'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        applicationId 'com.camviewer.app'
+        versionCode 37
+        versionName '1.9.8'
+        minSdk 26
+        targetSdk 34
+    }
+    sourceSets.main {
+        manifest.srcFile 'AndroidManifest.xml'
+        java.srcDirs = ['java']
+        res.srcDirs = ['res']
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    buildTypes.release { minifyEnabled false }
+    lint { checkReleaseBuilds false }
+}
+dependencies { implementation 'com.google.android.gms:play-services-auth:22.0.0' }

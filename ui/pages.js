@@ -7,7 +7,7 @@ const make = (tag, props={}, ...children) => {
 };
 const isCloud = name => /^cloud_/.test(name), isCard = name => /^card_/.test(name);
 const parts = name => {
-  name=name.replace(/^pc:/,"");
+  name=name.replace(/^(?:pc:|drive:[\w-]+:)/,"");
   if (isCard(name)) {
     const [,,start,from] = name.split("_"), at = new Date(+start+from*1000);
     return {day:iso(at),clock:[at.getHours(),at.getMinutes(),at.getSeconds()].map(n => String(n).padStart(2,"0")).join(":")};
@@ -53,7 +53,8 @@ function route() {
   if (page==="playback") {
     const wanted = clip ? decodeURIComponent(clip) : null;
     if (wanted!==chosen) { chosen = wanted; wanted ? play(wanted) : idle(); }
-    if(wanted?.startsWith("pc:")) {source="pc";if(!remote.length)loadPC()}
+    if(wanted?.startsWith("drive:")){source="drive";if(!driveClips.length)loadDrive()}
+    else if(wanted?.startsWith("pc:")) {source="pc";if(!remote.length)loadPC()}
     else if(wanted && !isCard(wanted) && !isCloud(wanted))source="device";
     if (wanted && isCloud(wanted)) source = "cloud";
     if (wanted && isCard(wanted)) source = "card";
@@ -83,6 +84,7 @@ async function load() {
 }
 function draw() { drawRecents(); drawPlayback(); drawEvents(); }
 function picture(clip) {
+  if(clip.drive)return make("span",{className:"driveBadge",textContent:"Drive"});
   if(clip.remote)return make("span",{className:"note",textContent:"PC"});
   const address = "/api/thumb?name="+encodeURIComponent(clip.name), image = make("img",{alt:"",loading:"lazy",src:address});
   image.onerror = async () => { image.onerror = () => image.remove(); if (await makeThumb(clip.name,address)) image.src = address+"&new"; else image.remove(); };
@@ -170,7 +172,7 @@ const hasAI=c=>c.tags?.some(tag=>tag!=="Motion");
 const label=c=>[c.protected?"Protected":"",c.tags?.join(" · ") || c.kind || kind(c),c.camera,c.count?c.count+(c.count===1?" person":" people"):"",c.seconds?Math.round(c.seconds)+"s":""].filter(Boolean).join(" · ");
 const matches=(c,text)=>(label(c)+" "+clipTitle(c)).toLowerCase().includes(text.trim().toLowerCase());
 const tone=c=>c.protected?"protected":hasAI(c)?"detected":c.motion||c.kind==="Alarm"?"movement":"recorded";
-const clipKey=c=>(c.remote?"pc:":"")+c.name;
+const clipKey=c=>(c.drive?"drive:"+c.drive+":":c.remote?"pc:":"")+c.name;
 function setTimeline(list){
   timed=list;
   timeline.hidden=!list.length;
@@ -235,6 +237,26 @@ $("#earlier").onclick=()=>{origin-=span;paintTime()};
 $("#later").onclick=()=>{origin+=span;paintTime()};
 $("#followTime").onclick=e=>{const b=e.currentTarget;b.setAttribute("aria-pressed",b.getAttribute("aria-pressed")!=="true")};
 let remote=[],pcError="",pcBusy=false;
+let driveClips=[],driveError="",driveBusy=false,driveGeneration=0;
+async function loadDrive(){
+  if(driveBusy)return;
+  const generation=driveGeneration;
+  driveBusy=true;driveError="";drawPlayback();
+  try{
+    if(!(await api("/api/drive/status")).connected)throw Error("Connect your Google account to view backed up recordings.");
+    const result=await api("/api/drive/clips");
+    if(generation===driveGeneration){
+      driveClips=result.clips;
+      if(chosen?.startsWith("drive:") && player.error && driveClips.some(c=>clipKey(c)===chosen))play(chosen);
+    }
+  }catch(e){driveClips=[];driveError=e.message}
+  finally{driveBusy=false;drawPlayback()}
+}
+document.addEventListener("drive-account",()=>{
+  driveGeneration++;driveClips=[];
+  if(chosen?.startsWith("drive:")){chosen=null;idle();location.hash="#playback"}
+  if(source==="drive")loadDrive();
+});
 async function loadPC(){
   if(pcBusy)return;
   pcBusy=true;pcError="";drawPlayback();
@@ -243,7 +265,7 @@ async function loadPC(){
   finally{pcBusy=false;drawPlayback()}
 }
 api("/api/link").then(s=>$("#pcSource").hidden=!s.home).catch(()=>{});
-$("#refreshPc").onclick=loadPC;
+$("#refreshPc").onclick=()=>source==="drive"?loadDrive():loadPC();
 $("#searchClips").oninput=()=>drawPlayback();
 const protect=$("#protectClip");
 function syncProtect(){
@@ -261,7 +283,7 @@ protect.onclick=async()=>{
   finally{protect.disabled=false}
 };
 
-for (const b of document.querySelectorAll("#clipSource button")) b.onclick = () => { source = b.value; if(source==="pc" && !pcBusy)loadPC(); else drawPlayback(); };
+for (const b of document.querySelectorAll("#clipSource button")) b.onclick = () => { source = b.value; if(source==="drive")loadDrive();else if(source==="pc" && !pcBusy)loadPC(); else drawPlayback(); };
 window.showCloud = () => { source = "cloud"; location.hash==="#playback" ? drawPlayback() : location.hash = "#playback"; };
 
 // Recordings on the memory card in the camera.
@@ -403,8 +425,9 @@ function drawPlayback() {
   if (page!=="playback") return;
   for (const b of document.querySelectorAll("#clipSource button")) b.setAttribute("aria-pressed",b.value===source);
   const fromPC=source==="pc";
-  $("#refreshPc").hidden=!fromPC;
-  $("#searchClips").hidden=$("#clipFilter").hidden=$("#deviceDays").hidden=source!=="device" && !fromPC;
+  const fromDrive=source==="drive";
+  $("#refreshPc").hidden=!fromPC && !fromDrive;
+  $("#searchClips").hidden=$("#clipFilter").hidden=$("#deviceDays").hidden=source!=="device" && !fromPC && !fromDrive;
   $("#cardPick").hidden = source!=="card";
   $("#cloudPick").hidden = source!=="cloud";
   if (source!=="card") drawnCard = null;
@@ -415,11 +438,17 @@ function drawPlayback() {
   $("#clearDay").hidden = !day;
   for (const b of document.querySelectorAll("#clipFilter button")) b.setAttribute("aria-pressed",b.value===filter);
   if(fromPC && (pcBusy || pcError)){setTimeline([]);return box.replaceChildren(make("p",{className:"note",textContent:pcBusy?"Loading PC recordings…":pcError}))}
-  if (stop && !fromPC) {setTimeline([]);return box.replaceChildren(...stop)}
-  const list = (fromPC?remote:clips).filter(c => matches(c,$("#searchClips").value) && (filter==="all" || c.motion===(filter==="motion")) && (!day || parts(c.name).day===day));
+  if(fromDrive && (driveBusy || driveError || !driveClips.length)){
+    setTimeline([]);
+    const setup=make("button",{textContent:"Cloud backup settings",onclick:()=>window.openBackup()});
+    return box.replaceChildren(make("div",{className:"driveEmpty"},
+      make("p",{textContent:driveBusy?"Loading Google Drive…":driveError || "No video backups yet. You can back up a recording from Device."}),...(driveBusy?[]:[setup])));
+  }
+  if (stop && !fromPC && !fromDrive) {setTimeline([]);return box.replaceChildren(...stop)}
+  const list = (fromDrive?driveClips:fromPC?remote:clips).filter(c => matches(c,$("#searchClips").value) && (filter==="all" || c.motion===(filter==="motion")) && (!day || parts(c.name).day===day));
   setTimeline(list);
   if (!list.length) return box.replaceChildren(make("p",{className:"note",
-    textContent:fromPC?"No matching recordings on this PC.":clips.length ? "Nothing matches these filters." : "No recordings yet. Press Record on the Live page to make one."}));
+    textContent:fromPC?"No matching recordings on this PC.":fromDrive || clips.length ? "Nothing matches these filters." : "No recordings yet. Press Record on the Live page to make one."}));
   const at = box.scrollTop;
   box.replaceChildren(...byDay(list,clip => {
     const b = make("button",{className:"clipRow"},make("span",{className:"clip"},picture(clip)),
@@ -556,9 +585,11 @@ function progress() {
 function play(name) {
   syncProtect();
   const pc=name.startsWith("pc:");
-  const query = "?name="+encodeURIComponent(pc?name.slice(3):name)+(pc?"&pc=1":"");
+  const drive=name.startsWith("drive:");
+  const query = drive?"?drive="+encodeURIComponent(name.split(":")[1]):"?name="+encodeURIComponent(pc?name.slice(3):name)+(pc?"&pc=1":"");
+  $("#driveClip").hidden=drive;
   $("#playerBox").dataset.state = "open";
-  $("#playerTitle").textContent = /^(pc:)?(rec|motion|cloud|card)_/.test(name) ? clipTitle({name}) : "Recording";
+  $("#playerTitle").textContent = /^(pc:|drive:[\w-]+:)?(rec|motion|cloud|card)_/.test(name) ? clipTitle({name}) : "Recording";
   $("#downloadClip").href = "/api/download"+query;
   elapsed.textContent = "";
   seek.value = 0;
@@ -590,6 +621,66 @@ function play(name) {
     player.play().catch(() => {});
   },e => { if (chosen===name) elapsed.textContent = e.message; });
 }
+// Capture the clip at click time so Auto-next cannot export the next video.
+const driveButton=$("#driveClip"), driveDialog=$("#driveDialog");
+let exportName;
+driveButton.onclick=()=>{
+  if(!chosen || driveButton.disabled)return;
+  exportName=chosen;
+  $("#driveName").textContent=$("#playerTitle").textContent+" · "+exportName.replace(/^pc:/,"");
+  $("#driveInstructions").textContent=window.phone?.saveDrive?
+    "Open the location menu in the file picker, select Google Drive, choose your account and folder, then tap Save. If Drive is missing, install it and sign in.":
+    "Choose a folder under Google Drive → My Drive. Use Drive for desktop and sign in first. A folder outside Google Drive will only save a local copy.";
+  $("#driveChoose").textContent=window.phone?.saveDrive?"Choose location":"Choose folder";
+  $("#driveDirect").hidden=true;
+  $("#driveSetup").hidden=false;
+  const selected=exportName;
+  api("/api/drive/status").then(s=>{
+    if(selected!==exportName || !driveDialog.open)return;
+    const local=/^(motion|rec)_/.test(selected);
+    if(s.connected && local){
+      $("#driveDirect").hidden=false;
+      $("#driveDirect").textContent="Back up to "+s.email;
+      $("#driveInstructions").textContent="Queue this video for direct upload to Google Drive. Your backup schedule and speed limit apply. You can also save a copy using the folder picker.";
+    }else if(s.connected){
+      $("#driveInstructions").textContent+=" For direct backup, first save a copy on this device.";
+    }
+  }).catch(()=>{});
+  driveDialog.showModal();
+};
+$("#driveSetup").onclick=()=>{driveDialog.close();window.openBackup()};
+$("#driveDirect").onclick=async()=>{
+  const selected=exportName;
+  try{
+    const r=await api("/api/drive/queue",{name:selected});
+    driveDialog.close();
+    toast(r.complete?"This recording has already been backed up.":"Queued for Google Drive. Check Cloud backup for progress.");
+  }catch(e){toast(e.message)}
+};
+$("#driveCancel").onclick=()=>driveDialog.close();
+window.driveExportDone=status=>{
+  driveButton.disabled=false;
+  driveButton.querySelector("span").textContent="Google Drive";
+  driveButton.title="Save to Google Drive";
+  if(status==="saved")toast("Copy saved to the selected folder. Check Drive for sync status.");
+  if(status==="error")toast("Couldn’t save the entire video. Check the destination and retry.");
+};
+$("#driveChoose").onclick=async()=>{
+  if(driveButton.disabled || !exportName)return;
+  const name=exportName.replace(/^pc:/,""),pc=exportName.startsWith("pc:");
+  driveDialog.close();
+  driveButton.disabled=true;
+  driveButton.querySelector("span").textContent="Saving…";
+  driveButton.title="Saving recording";
+  try{
+    if(window.phone?.saveDrive){window.phone.saveDrive(name,pc);return}
+    const result=await api("/api/drive/export",{name,pc});
+    window.driveExportDone(result.cancelled?"cancelled":result.file?"saved":"error");
+  }catch(e){
+    window.driveExportDone("cancelled");
+    toast(e.message || "Couldn’t save the recording.");
+  }
+};
 $("#keepClip").onclick = async () => {
   const b = $("#keepClip"), name = chosen;
   b.disabled = true;
@@ -611,7 +702,7 @@ player.onended = () => {
   const next=isCard(chosen) && cardNext(chosen);if(next)open(next);
 };
 player.onplay = player.onpause = () => { button.textContent = player.paused ? "Play" : "Pause"; };
-player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = chosen?.startsWith("pc:")?"Cannot play this PC recording. Check PC Pair and sharing.":isCloud(chosen || "") || isCard(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
+player.onerror = () => { if (player.getAttribute("src")) elapsed.textContent = chosen?.startsWith("drive:")?"Cannot play this backup. Check your Drive connection and refresh.":chosen?.startsWith("pc:")?"Cannot play this PC recording. Check PC Pair and sharing.":isCloud(chosen || "") || isCard(chosen || "") ? "This video can’t be played here. Press Download to watch it in your video player." : "This recording was made by the older CamViewer. Press Download to watch it in your video player."; };
 button.onclick = () => player.paused ? player.play().catch(() => {}) : player.pause();
 player.onclick = button.onclick;
 $("#rate").onchange = () => { player.playbackRate = +$("#rate").value; };

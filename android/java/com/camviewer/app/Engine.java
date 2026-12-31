@@ -7,6 +7,36 @@ final class Engine {
     private static native void prepare(android.content.Context app, String folder);
     private static boolean ready;
     private static android.content.Context context;
+    static native void driveLogin(String nonce,String token);
+    static boolean driveWifi(){
+        android.net.ConnectivityManager network=context.getSystemService(android.net.ConnectivityManager.class);
+        android.net.NetworkCapabilities caps=network.getNetworkCapabilities(network.getActiveNetwork());
+        return caps!=null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+    }
+    static com.google.android.gms.auth.api.identity.AuthorizationRequest driveRequest(String account){
+        com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder builder =
+            com.google.android.gms.auth.api.identity.AuthorizationRequest.builder()
+                .setRequestedScopes(java.util.Collections.singletonList(
+                    new com.google.android.gms.common.api.Scope("https://www.googleapis.com/auth/drive.file")));
+        if(account!=null)builder.setAccount(new android.accounts.Account(account,"com.google"));
+        return builder.build();
+    }
+    // Only the native backup worker calls this, never the WebView or UI thread.
+    static String driveToken(String account,String old){
+        try {
+            com.google.android.gms.auth.api.identity.AuthorizationClient client=
+                com.google.android.gms.auth.api.identity.Identity.getAuthorizationClient(context);
+            if(!old.isEmpty()){
+                com.google.android.gms.tasks.Tasks.await(client.clearToken(
+                    com.google.android.gms.auth.api.identity.ClearTokenRequest.builder().setToken(old).build()),
+                    15,java.util.concurrent.TimeUnit.SECONDS);
+            }
+            com.google.android.gms.auth.api.identity.AuthorizationResult result =
+                com.google.android.gms.tasks.Tasks.await(client.authorize(driveRequest(account)),30,java.util.concurrent.TimeUnit.SECONDS);
+            if(!result.hasResolution())return result.getAccessToken();
+        } catch(Exception unavailable) {}
+        return null;
+    }
     static String recordingRoots() {
         org.json.JSONArray roots = new org.json.JSONArray();
         roots.put(context.getFilesDir().getAbsolutePath());

@@ -1,6 +1,6 @@
 [package]
 name = "camviewer"
-version = "1.9.3"
+version = "1.9.8"
 edition = "2021"
 description = "Private viewer for V380 and ONVIF cameras"
 
@@ -20,6 +20,8 @@ getrandom = "0.2"
 iroh = { version = "1.7.0", default-features = false, features = ["tls-ring", "portmapper"] }
 md-5 = "0.10"
 qrcodegen = "1.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "blocking"] }
+url = "2"
 roxmltree = "0.20"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

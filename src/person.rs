@@ -312,6 +312,7 @@ fn close(a: &[f32; 4], b: &[f32; 4]) -> bool {
 pub struct Look { pub picture: Picture, pub changed: Changed, pub fresh: Changed, pub movement: bool }
 /// What one look gave.
 pub struct Sight { pub moving: bool, pub people: Vec<Track>, pub objects: Vec<(&'static str,Person)>, pub picture:Picture,
+    pub inference_ms: Option<f64>,
     pub(crate) parked: Option<([f32;4],Vec<crate::parking::Vehicle>)> }
 /// Looks on its own thread, so that a slow phone does not fall behind the video. One picture at a time.
 pub struct Lookout { ask: SyncSender<(Look,Option<[f32;4]>,bool)>, answers: Receiver<Result<Sight, String>> }
@@ -323,6 +324,8 @@ impl Lookout {
             let mut eyes = match Eyes::new() { Ok(e) => e, Err(e) => { let _ = tell.send(Err(e)); return } };
             for (look,zone,manual) in jobs {
                 let answer = (|| {
+                    let began=Instant::now();
+                    let inferred=(zone.is_some() && !manual) || look.movement || !eyes.crowd.tracks.is_empty();
                     let parked = match zone {
                         Some(z) if manual => Some((z,vec![])),
                         Some(z) => Some((z,eyes.quick.parked(&look.picture,z)?)),
@@ -331,7 +334,8 @@ impl Lookout {
                     let moving = if look.movement || !eyes.crowd.tracks.is_empty() {
                         eyes.follow(&look, Instant::now())?
                     } else { false };
-                    Ok(Sight { moving, parked, people: eyes.crowd.people(), objects:std::mem::take(&mut eyes.objects),picture:look.picture })
+                    Ok(Sight { moving, parked, people: eyes.crowd.people(), objects:std::mem::take(&mut eyes.objects),picture:look.picture,
+                        inference_ms:inferred.then(||began.elapsed().as_secs_f64()*1000.) })
                 })();
                 if tell.send(answer).is_err() { return }
             }

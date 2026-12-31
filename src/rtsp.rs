@@ -16,6 +16,7 @@ pub enum Code { MuLaw, ALaw, Pcm { big: bool }, Adpcm }
 struct Track { video: bool, pt: u8, codec: String, rate: u32, channels: u8, fmtp: String, control: String }
 
 pub trait Sink {
+    fn network(&mut self, _rtt: Option<Duration>, _received: u32, _missing: u32) {}
     fn params(&mut self, p: Params);
     /// One picture: its NAL units, 90 kHz time, and whether it stands alone.
     fn picture(&mut self, nals: &[Vec<u8>], time: u32, key: bool);
@@ -190,6 +191,33 @@ impl Depacketizer {
     }
 }
 
+// Count gaps on the video SSRC only. Interleaved TCP preserves packet order.
+// Duplicates, source changes and large sequence resets are not loss estimates.
+#[derive(Default)]
+struct Packets {
+    last: Option<(u32, u16)>,
+    received: u32,
+    missing: u32,
+}
+impl Packets {
+    fn push(&mut self, source: u32, seq: u16) {
+        if let Some((_, prev)) = self.last.filter(|(id,_)| *id == source) {
+            let delta = seq.wrapping_sub(prev);
+            if delta == 0 || delta > 65535-100 { return }
+            if delta < 3000 { self.missing += u32::from(delta-1); }
+        }
+        self.received += 1;
+        self.last=Some((source,seq));
+    }
+}
+#[test]
+fn video_sequence_wrap_duplicate_gap_and_restart() {
+    let mut p=Packets::default();
+    for n in [65534,65535,0,0,3,2,4,9000] {p.push(1,n)}
+    p.push(2,9100);
+    assert_eq!((p.received,p.missing),(7,2));
+}
+
 /// Play until the connection ends or `stop` is set.
 pub fn play(address: &Url, stop: &AtomicBool, sink: &mut dyn Sink) -> Res<()> {
     if address.scheme != "rtsp" { return Err(bad("The video address must start with rtsp://")) }
@@ -222,21 +250,45 @@ pub fn play(address: &Url, stop: &AtomicBool, sink: &mut dyn Sink) -> Res<()> {
     }
     let name = all.iter().find(|t| !t.video).map(|t| t.codec.as_str()).unwrap_or("");
     sink.ready(format.as_ref(), name);
+    let sent=Instant::now();
     c.request("PLAY", &plain, "Range: npt=0.000-")?;
+    sink.network(Some(sent.elapsed()),0,0);
+    let mut packets=Packets::default();
+    let mut report=Instant::now();
+    let mut pending:Option<(u32,Instant)>=None;
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if last.elapsed() > Duration::from_secs(20) {
             c.send("OPTIONS", &plain, "")?;
             last = Instant::now();
+            pending=Some((c.seq,last));
         }
         match c.reader.fill_buf()?.first() {
             Some(b'$') => {}
-            Some(_) => { c.response()?; continue }
+            Some(_) => {
+                let (_,headers,_)=c.response()?;
+                if let Some((seq,at))=pending {
+                    if find(&headers,"cseq").and_then(|s|s.parse().ok())==Some(seq) {
+                        sink.network(Some(at.elapsed()),0,0);
+                        pending=None;
+                    }
+                }
+                continue
+            }
             None => return Err(other("The camera closed the video connection.")),
         }
         let (channel, data) = c.packet()?;
         if channel == channels[0] {
-            if let Some((p, marker, time)) = payload(&data, video.pt) { pictures.push(p, marker, time, sink) }
+            if let Some((p, marker, time)) = payload(&data, video.pt) {
+                packets.push(u32::from_be_bytes(data[8..12].try_into().unwrap()),u16::from_be_bytes([data[2],data[3]]));
+                if report.elapsed()>=Duration::from_secs(1) {
+                    sink.network(None,packets.received,packets.missing);
+                    packets.received=0;
+                    packets.missing=0;
+                    report=Instant::now();
+                }
+                pictures.push(p, marker, time, sink)
+            }
         } else if channel == channels[1] {
             let (Some(t), Some(f)) = (sound, &format) else { continue };
             let Some((p, _, _)) = payload(&data, t.pt) else { continue };

@@ -80,6 +80,7 @@ fn health_counts_complete_seconds_and_preserves_gaps() {
 }
 
 pub struct Live { state: Mutex<State>, news: Condvar, target: Mutex<(Option<Url>, Arc<AtomicBool>)>, wake: Condvar, paused: AtomicBool,
+    pub(crate) measures: Mutex<crate::health::Measures>,
     /// Set for the extra cameras of the grid: each keeps to its own camera and way.
     only: Option<Source>, closed: AtomicBool,
     /// The picture comes over V380's own service at home, because the camera's RTSP is off.
@@ -101,6 +102,7 @@ impl Live {
     }
     fn make(url: Option<Url>, only: Option<Source>) -> Arc<Live> {
         let live = Arc::new(Live {
+            measures:Mutex::new(crate::health::Measures::new()),
             state: Mutex::new(State { params: None, recent: VecDeque::new(), epoch: 0, status: "Not configured".into(), fps: 0., seq: 0,
                 meter: Meter::default(), writer: None, recording: None, record_error: String::new(), audio: None, audio_name: String::new(), listeners: vec![] }),
             news: Condvar::new(), target: Mutex::new((url, Arc::new(AtomicBool::new(false)))), wake: Condvar::new(), paused: AtomicBool::new(false), only, record_audio:AtomicBool::new(false), closed: AtomicBool::new(false), local: AtomicBool::new(false) });
@@ -121,13 +123,18 @@ impl Live {
         };
         let format = s.params.as_ref().map(|p| format!("{} × {} · {}", p.width, p.height,
             if p.is_h265() { "H.265" } else { "H.264" }));
-        serde_json::json!({
+        let bits=s.meter.history(now);
+        let rates:Vec<_>=bits.iter().rev().take(5).flatten().copied().collect();
+        let mut info=serde_json::json!({
             "state":state, "format":format, "fps":s.fps, "age":age,
             "uptime":s.meter.started.map(|t|t.elapsed().as_secs()),
             "lost":s.meter.lost.map(|t|t.elapsed().as_secs()),
-            "bits":s.meter.history(now), "recording":s.recording.is_some(),
+            "bits":bits,"bitrate":(!rates.is_empty()).then(||rates.iter().sum::<u64>()/rates.len() as u64),
+            "recording":s.recording.is_some(),
             "error":s.record_error, "audio":s.audio.as_ref().map(Option::is_some),
-        })
+        });
+        self.measures.lock().unwrap().report(&mut info);
+        info
     }
 
     pub fn set_url(&self, url: Option<Url>) {
@@ -137,6 +144,7 @@ impl Live {
             let mut s = self.state();
             forget(&mut s);
             s.meter = Meter::default();
+            *self.measures.lock().unwrap()=crate::health::Measures::new();
         }
         self.say("Connecting...");
         target.0 = url;
@@ -212,7 +220,9 @@ impl Live {
             let target = self.target.lock().unwrap();
             {
                 let mut s = self.state();
-                if was_live && !stop.load(Ordering::Relaxed) { s.meter.lost = Some(Instant::now()); }
+                let lost=was_live && !stop.load(Ordering::Relaxed);
+                if lost { s.meter.lost = Some(Instant::now()); }
+                self.measures.lock().unwrap().disconnected(lost,s.recording.is_some());
                 forget(&mut s);
                 s.audio = None;
                 s.listeners.clear();
@@ -292,6 +302,7 @@ impl Live {
         let mut writer = Writer::new(folder, &name, (*params).clone()).map_err(failed)?;
         let from = s.recent.iter().rposition(|f| f.key).unwrap_or(0);
         for f in s.recent.iter().skip(from) { writer.frame(f).map_err(failed)? }
+        {let mut meters=self.measures.lock().unwrap();let overlap=meters.motion_writing;meters.start(overlap);}
         s.writer = Some(writer);
         s.record_error.clear();
         s.recording = Some(format!("{name}.mp4"));
@@ -346,6 +357,11 @@ struct Feed<'a> {
     count: u32, since: Instant, decoder: Option<crate::audio::Decoder>,
 }
 impl Sink for Feed<'_> {
+    fn network(&mut self,rtt:Option<Duration>,received:u32,missing:u32){
+        if !self.stop.load(Ordering::Relaxed){
+            self.live.measures.lock().unwrap().network(rtt,received,missing);
+        }
+    }
     fn params(&mut self, p: Params) {
         let mut s = self.live.state();
         if s.params.as_deref() == Some(&p) { return }
@@ -372,10 +388,11 @@ impl Sink for Feed<'_> {
         self.clock += self.duration as u64;
         if let Some(w) = &mut s.writer {
             if let Err(e) = w.frame(&frame) {
+                self.live.measures.lock().unwrap().gap();
                 s.record_error = format!("Recording stopped: {e}");
                 s.writer = None;
                 s.recording = None;
-            }
+            } else { self.live.measures.lock().unwrap().written(frame.seq); }
         }
         s.meter.count(tick(), frame.data.len());
         s.recent.push_back(frame);
@@ -388,7 +405,7 @@ impl Sink for Feed<'_> {
         if s.status != "Live" { s.status = "Live".into(); self.since = Instant::now(); self.count = 0 }
         self.count += 1;
         let passed = self.since.elapsed().as_secs_f64();
-        if passed >= 2. { s.fps = self.count as f64 / passed; self.count = 1; self.since = Instant::now() }
+        if passed >= 2. { s.fps = (self.count-1) as f64 / passed; self.count = 1; self.since = Instant::now() }
         drop(s);
         self.live.news.notify_all();
     }

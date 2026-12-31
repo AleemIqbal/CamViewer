@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "camviewer"
-version = "1.9.3"
+version = "1.9.8"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -277,6 +277,7 @@ dependencies = [
  "libc",
  "md-5",
  "qrcodegen",
+ "reqwest",
  "roxmltree",
  "rten",
  "rten-tensor",
@@ -289,6 +290,7 @@ dependencies = [
  "symphonia-core",
  "tao",
  "tokio",
+ "url",
  "webpki-roots",
  "windows 0.61.3",
  "wry",
@@ -3462,6 +3464,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

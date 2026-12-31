@@ -1,0 +1,46 @@
+#backup{display:grid;gap:14px;min-width:0}
+#backup h3{font-size:16px}
+#backup p,#backup ol{font-size:13px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+#backup ol{padding-left:20px}
+#backup li+li{margin-top:6px}
+#backup .driveCard{background:var(--bg);border:1px solid var(--line);padding:18px;border-radius:14px;display:grid;gap:14px;min-width:0}
+#backup>.driveCard{background:linear-gradient(120deg,#112524,var(--bg) 70%);border-color:#2b4646}
+#backup .driveHeading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#backup .driveHeading svg{color:var(--live);width:44px;height:44px;padding:9px;background:#153a33;border-radius:13px}
+#backup .driveHeading>div{min-width:0;flex:1 1 170px}
+#backup .driveHeading strong{color:var(--muted);font-size:12px}
+#backup .driveHeading strong.online{color:var(--live)}
+#backup .backupStats{display:grid;gap:10px;min-width:0}
+#backup progress{height:7px;width:100%;border:0;border-radius:8px;overflow:hidden;accent-color:var(--live)}
+#backup progress::-webkit-progress-bar{background:var(--line)}
+#backup progress::-webkit-progress-value{background:var(--live)}
+#backup .driveTotals{display:grid;grid-template-columns:repeat(3,1fr) 1.5fr;gap:12px;margin:6px 0}
+#backup .driveTotals span{color:var(--muted);font-size:12px}
+#backup .driveTotals b{color:var(--text);display:block;font-size:15px;font-weight:600;margin-top:3px}
+#backup .driveActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#backup .driveActions button,#driveDialog #driveDirect{white-space:normal;overflow-wrap:anywhere}
+#backup .driveError{color:var(--active);border-top:1px solid var(--line);padding-top:10px}
+#hub #backup label{display:flex;align-items:center;gap:10px;font-weight:500}
+#backup .driveAuto label{font-weight:600;font-size:16px}
+#backup form{display:grid;gap:14px;min-width:0}
+#backup .driveKinds{display:grid;grid-template-columns:1fr 1fr;gap:14px 10px}
+#backup .driveFields{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:10px}
+#backup .driveFields.keepFields{grid-template-columns:1fr 1fr}
+#hub #backup .driveFields label,#hub #backup #driveFileLabel{display:grid;gap:6px;min-width:0;color:var(--muted)}
+#backup input:not(.switch),#backup select{width:100%;min-width:0;padding:7px;border:1px solid var(--line-strong);background:var(--panel);border-radius:8px;color:var(--text);font:inherit;height:38px}
+#backup #driveFileLabel{margin-top:16px}
+#backup #driveSignature{margin-top:12px;font:13px/1.5 monospace;user-select:text;color:var(--text)}
+#backup #driveFileLabel input{height:auto}
+#driveDialog #driveDirect{margin:0 6px 6px 0;background:var(--live);color:#121c19}
+#clipSource.seg{flex-wrap:wrap}
+#clipSource.seg button{min-width:max-content;flex:1 0 auto}
+.driveEmpty{display:grid;justify-items:start;gap:15px;padding:20px 16px;color:var(--muted)}
+.driveBadge{display:grid;place-items:center;height:100%;color:var(--live);background:#112825;border-radius:6px}
+@media(max-width:650px){
+ #backup .driveCard{padding:14px;gap:12px}
+ #backup .driveTotals{grid-template-columns:1fr 1fr}
+ #backup .driveKinds{grid-template-columns:1fr}
+ #backup .driveFields{grid-template-columns:1fr 1fr}
+ #backup .driveFields:not(.keepFields) label:first-child{grid-column:1/-1}
+ #backup .driveActions button{flex:1 1 auto}
+}

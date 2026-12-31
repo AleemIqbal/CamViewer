@@ -498,8 +498,10 @@ function appSettings() {
   const out = [group("Motion recording",motionSwitch()),group("When a person shows",personSwitch())];
   if (window.cameraExtras) out.push(window.cameraExtras());
   if (background) out.push(group("In the background",
-    appSwitch("Automatic picture-in-picture","Float the live camera when another app covers CamViewer or you minimize it. Press Esc in the small window to return.",background.pip_on_minimize===true,
+    appSwitch("Picture-in-picture when minimized","Float the live camera when you minimize CamViewer. Press Esc in the small window to return.",background.pip_on_minimize===true,
       async on => { ({background} = await api("/api/app",{pip_on_minimize:on})); }),
+    appSwitch("Picture-in-picture when covered","Float the live camera when another app covers CamViewer. Press Esc in the small window to return.",background.pip_on_cover===true,
+      async on => { ({background} = await api("/api/app",{pip_on_cover:on})); }),
     appSwitch("Keep running after closing","CamViewer stays next to the clock and goes on recording. To quit, right-click its icon",background.keep_running,
       async on => { ({background} = await api("/api/app",{keep_running:on})); }),
     appSwitch("Start with Windows","Opens quietly in the background when you sign in",background.start_with_windows,
@@ -515,7 +517,9 @@ function appSettings() {
       }))));
   return out;
 }
+SECTIONS.backup = ["Cloud backup","drive",()=>[window.driveSettings()]];
 SECTIONS.app = ["App","home",appSettings];
+window.openBackup=()=>{if(!hub.open)hub.showModal();show("backup")};
 let section = "alarm";
 function show(name) {
   window.camPrefs.close();
@@ -528,7 +532,7 @@ function show(name) {
   $("#hubTitle").textContent = SECTIONS[name][0];
   pane.scrollTop = 0;
   if (name==="app") api("/api/app").then(a => { background = a.background; if (hub.open && section==="app") pane.replaceChildren(...appSettings()); },() => {});
-  if (cam || ["app","siren","recording"].includes(name)) return pane.replaceChildren(...SECTIONS[name][2]().flat());
+  if (cam || ["app","siren","recording","backup"].includes(name)) return pane.replaceChildren(...SECTIONS[name][2]().flat());
   const retry = el("button",{type:"button",className:"btn",textContent:"Try again"});
   retry.onclick = async () => { await attempt(retry,load); show(section); };
   pane.replaceChildren(el("div",{className:"empty"},el("p",{textContent:problem}),retry,
@@ -549,7 +553,7 @@ $("#settingsBtn").onclick = async () => {
   hub.showModal();
   show(section);
   await load();
-  if (hub.open && !["app","siren"].includes(section)) {
+  if (hub.open && !["app","siren","backup"].includes(section)) {
     if(section==="recording"){
       const sections=SECTIONS.recording[2]();
       while(pane.children.length>2)pane.lastElementChild.remove();

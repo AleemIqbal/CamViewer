@@ -6,7 +6,7 @@ async function check(browser,phone){
   const errors=[];
   page.on("pageerror",err=>errors.push(err.message));
   page.setDefaultTimeout(5000);
-  let enabled=false;
+  const enabled={pip_on_minimize:false,pip_on_cover:false};
   await page.addInitScript(phone=>{
     window.signals=[];
     const send=value=>window.signals.push(value);
@@ -22,11 +22,11 @@ async function check(browser,phone){
   await page.route("**/*",r=>{
     const url=new URL(r.request().url()),p=url.pathname;
     if(url.hostname!=="127.0.0.1")return r.abort();
-    if(p==="/")return r.fulfill({contentType:"text/html",body:fs.readFileSync("ui/index.html","utf8").replaceAll("{{local_volume}}","65")});
+    if(p==="/")return r.fulfill({contentType:"text/html",body:fs.readFileSync("ui/index.html","utf8").replaceAll("{{local_volume}}","65").replaceAll("{{version}}","1.0.0")});
     if(/^\/[a-z]+\.(css|js)$/.test(p))return r.fulfill({path:"ui"+p});
     if(p==="/api/app"){
-      if(r.request().method()==="POST")enabled=r.request().postDataJSON().pip_on_minimize;
-      return r.fulfill({json:{background:phone?null:{pip_on_minimize:enabled,keep_running:true,start_with_windows:true}}});
+      if(r.request().method()==="POST")Object.assign(enabled,r.request().postDataJSON());
+      return r.fulfill({json:{background:phone?null:{...enabled,keep_running:true,start_with_windows:true}}});
     }
     if(p==="/api/live")return r.abort();
     const data={
@@ -55,15 +55,17 @@ async function check(browser,phone){
     await page.setViewportSize({width:390,height:844});
     await page.waitForFunction(old=>JSON.stringify(window.sourceBounds)===JSON.stringify(old),portrait);
   }
-  for(const on of [true,false]){
+  const both=phone?["Automatic picture-in-picture"]:["Picture-in-picture when minimized","Picture-in-picture when covered"];
+  for(const name of both)for(const on of [true,false]){
     await page.click("#settingsBtn");await wait("pip-pause");
     await page.click('[data-section="app"]');
-    const input=page.getByRole("switch",{name:"Automatic picture-in-picture"});
+    const input=page.getByRole("switch",{name,exact:true});
     assert.equal(await input.isChecked(),!on);
     await input.click();
     if(phone)await page.waitForFunction(on=>window.floatEnabled===on,on);
-    else await page.waitForFunction(()=>!document.querySelector('[aria-label="Automatic picture-in-picture"]').disabled);
-    assert.equal(phone?await page.evaluate(()=>window.floatEnabled):enabled,on);
+    else await page.waitForFunction(name=>!document.querySelector('[aria-label="'+name+'"]').disabled,name);
+    if(phone)assert.equal(await page.evaluate(()=>window.floatEnabled),on);
+    else assert.deepEqual([enabled.pip_on_minimize,enabled.pip_on_cover],both.map(n=>n===name&&on));
     await page.click("#closeHub");await wait("pip-watch");
   }
   await page.click('a[href="#health"]');await wait("pip-pause");

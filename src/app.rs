@@ -26,7 +26,9 @@ const FIELDS: [&str; 8] = ["v380_number", "ip", "user", "password", "lan_passwor
 const HIDDEN: &str = "********";
 const PAGE_HEADERS: &[(&str, &str)] = &[("Cache-Control", "no-store"), ("Content-Security-Policy",
     "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' blob:; frame-ancestors 'none'")];
-const PAGES: [(&str, &str, &[u8]); 12] = [
+const PAGES: [(&str, &str, &[u8]); 14] = [
+    ("/backup.js","text/javascript; charset=utf-8",include_bytes!("../ui/backup.js")),
+    ("/backup.css","text/css; charset=utf-8",include_bytes!("../ui/backup.css")),
     ("/health.js", "text/javascript; charset=utf-8", include_bytes!("../ui/health.js")),
     ("/health.css", "text/css; charset=utf-8", include_bytes!("../ui/health.css")),
     ("/preferences.js", "text/javascript; charset=utf-8", include_bytes!("../ui/preferences.js")),
@@ -106,7 +108,7 @@ impl Drop for Lease {
 }
 
 /// rec_ or motion_, a date and time, and perhaps microseconds and a camera number.
-fn parse_clip(name: &str) -> Option<&str> {
+pub(crate) fn parse_clip(name: &str) -> Option<&str> {
     let rest = name.strip_suffix(".mp4")?;
     let rest = rest.strip_prefix("rec_").or_else(|| rest.strip_prefix("motion_"))?;
     let stamp = rest.get(..19)?;
@@ -134,6 +136,8 @@ impl Drop for Monitor {
     fn drop(&mut self){self.worker.shutdown(); self.live.close(); self.worker.wait_for_clip();}
 }
 pub struct App {
+    pub(crate) drive:crate::drive::Drive,
+    history:Mutex<crate::health::History>,
     storage:Arc<Storage>,
     monitors:Mutex<HashMap<String,Monitor>>,
     dir: PathBuf, config: Mutex<Config>, live: Arc<Live>, motion: Arc<Motion>, speaker: Arc<Speaker>, hushed: AtomicBool, siren_error: Mutex<String>,
@@ -183,6 +187,10 @@ fn hide_deleted(positions: &mut Value, mark: impl Fn(u64) -> PathBuf) {
     positions["pos_mark_cnt"] = json!(left);
 }
 
+/// Float the camera when another app covers the window. One switch stood for this and minimizing before 1.9.6.
+fn covers(c: &Config) -> bool {
+    c.get("pip_on_cover").or_else(|| c.get("pip_on_minimize")).and_then(Value::as_bool).unwrap_or(false)
+}
 impl App {
     /// Open the settings and recordings in `dir`, connect, and serve the interface. Returns its address.
     pub fn start(dir: &Path) -> std::io::Result<(Arc<App>, String)> {
@@ -203,12 +211,39 @@ impl App {
         let link = link::open(dir);
         let storage=Storage::new(dir.join("recordings"),config.get("recording_paths"));
         let app = Arc::new(App {
+            drive:crate::drive::Drive::open(dir,storage.clone(),port),
+            history:Mutex::new(crate::health::History::open(dir)),
             monitors:Default::default(), dir: dir.into(), config: Mutex::new(config), motion: Motion::with_storage(storage.clone(), live.clone()), live,storage,
             speaker: Default::default(), hushed: AtomicBool::new(false), siren_error: Default::default(), controls: Default::default(), connecting: Mutex::new(()), settings: Mutex::new(()),
             snapshot: Default::default(), key: hex(&random::<16>()), port, active: AtomicBool::new(true), link, cloud: cloud::open(dir),
             extras: Default::default(), startup: OnceLock::new(), card: crate::card::Card::new(dir) });
         if cfg!(windows) { app.link.host(app.clone()) }
         app.apply(&app.config());
+        let backup=Arc::downgrade(&app);
+        std::thread::spawn(move ||loop {
+            let delay={
+                let Some(app)=backup.upgrade() else{break};
+                if app.is_active() {
+                    let weak={
+                        let state=app.live.state();
+                        (state.fps>0. && state.fps<10.) || state.status.starts_with("Stream lost") ||
+                            state.recent.back().is_some_and(|f|f.at.elapsed().as_secs()>3)
+                    };
+                    app.drive.tick(weak)
+                }else{Duration::from_secs(2)}
+            };
+            std::thread::sleep(delay);
+        });
+        let weak=Arc::downgrade(&app);
+        std::thread::spawn(move ||loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let Some(app)=weak.upgrade() else {break};
+            if app.is_active(){
+                let sample=app.health();
+                let mut history=app.history.lock().unwrap();
+                if app.is_active(){history.sample(&sample,crate::health::now());}
+            }
+        });
         let me = app.clone();
         std::thread::spawn(move || me.match_v380());
         let me = app.clone();
@@ -256,6 +291,8 @@ impl App {
                 });
                 monitor.live.record_audio.store(audio,Ordering::Relaxed);
                 let mut m=monitor.worker.status.lock().unwrap();
+                monitor.worker.image.lock().unwrap().select(&self.dir,&key);
+                m.inspect=true;
                 m.suffix=if key=="main" {String::new()} else {format!("_{key}")};
                 m.options=options; m.camera=text(item,"name");
                 keep.push(key);
@@ -264,6 +301,8 @@ impl App {
         all.retain(|k,_|keep.contains(k));
         drop(all);
         let mut m=self.motion.status.lock().unwrap();
+        self.motion.image.lock().unwrap().select(&self.dir,&id);
+        m.inspect=active;
         m.options=if active {Self::options(c,&id)} else {Default::default()};
         m.camera=name;
         let on = |key: &str| self.is_active() && c[key] == true;
@@ -329,6 +368,7 @@ impl App {
     pub fn pip_on_minimize(&self) -> bool {
         self.config().get("pip_on_minimize").and_then(Value::as_bool).unwrap_or(false)
     }
+    pub fn pip_on_cover(&self) -> bool { covers(&self.config()) }
     /// Where the small picture-in-picture window was left: x, y, width and height in screen pixels.
     pub fn pip_place(&self) -> Option<[i32; 4]> {
         let c = self.config();
@@ -350,7 +390,7 @@ impl App {
     fn background(&self) -> Value {
         json!({"background": self.startup.get().map(|_| json!({
             "keep_running": self.wants("keep_running"), "start_with_windows": self.wants("start_with_windows"),
-            "pip_on_minimize": self.pip_on_minimize()
+            "pip_on_minimize": self.pip_on_minimize(), "pip_on_cover": self.pip_on_cover()
         }))})
     }
 
@@ -396,7 +436,7 @@ impl App {
     // Read existing connections only. Opening Health must not wake idle cameras.
     fn health(&self) -> Value {
         let now = crate::live::tick();
-        let cameras: Vec<_> = self.tiles().into_iter().map(|tile| {
+        let mut cameras: Vec<_> = self.tiles().into_iter().map(|tile| {
             let active = tile.source.is_none();
             let source = if active { Some((self.live.clone(), Some(self.motion.clone()))) }
                 else if let Some(m) = self.monitors.lock().unwrap().get(&tile.id) {
@@ -410,14 +450,19 @@ impl App {
                     let m = worker.status.lock().unwrap();
                     info["saving"] = json!(m.saving);
                     info["monitor"] = json!(m.options.monitor);
+                    info["image"]=worker.image.lock().unwrap().report();
                     if !m.error.is_empty() { info["error"] = json!(m.error); }
                     if m.options.parking { info["parking"] = json!(worker.parking()); }
+                    if !m.saving && info["recording"]!=true {info["written"]=Value::Null;}
                 }
                 info
             });
             json!({"id":tile.id,"name":tile.name,"v380":tile.v380,"active":active,"stream":stream})
         }).collect();
-        json!({"cameras":cameras})
+        let (available,capacity)=self.storage.capacity();
+        let free=capacity.filter(|_|available);
+        crate::health::assess(&mut cameras,free);
+        json!({"cameras":cameras,"available":available,"free":free})
     }
     /// All cameras in one answer, because a browser opens only six at once. Each part is: camera (1 byte), kind (1 byte),
     /// length (4 bytes), data. Kinds: 0 the list of cameras, 1 what a camera is doing, 2 its video format, 3 video.
@@ -476,6 +521,7 @@ impl App {
     pub fn is_active(&self) -> bool { self.active.load(Ordering::Relaxed) }
     pub fn close(&self) {
         self.set_active(false);
+        self.history.lock().unwrap().flush(crate::health::now());
         for _ in 0..30 {                     // let a motion clip and the siren finish
             if !self.motion.status.lock().unwrap().saving && !self.speaker.guarding.load(Ordering::Relaxed) { break }
             std::thread::sleep(Duration::from_millis(100));
@@ -588,6 +634,7 @@ impl App {
         // that only this window was given.
         let home = format!("127.0.0.1:{}", self.port);
         if q.header("host") != home { return r.send(403, "text/plain", &[], b"Open this page from the CamViewer app: press Open in Chrome.") }
+        if q.method=="GET" && q.path=="/drive/callback"{return self.drive.callback(q,r)}
         if q.path == "/" && q.get("key") == self.key {
             return r.head(303, &[("Location", "/"), ("Content-Length", "0"),
                 ("Set-Cookie", &format!("camviewer={}; Path=/; HttpOnly; SameSite=Strict", self.key))]);
@@ -603,7 +650,8 @@ impl App {
         if q.path == "/" {
             // Restore even a muted slider before Listen or the local test can start.
             let volume = self.config().get("local_volume").and_then(volume_percent).unwrap_or(65);
-            let page = include_str!("../ui/index.html").replace("{{local_volume}}", &volume.to_string());
+            let page = include_str!("../ui/index.html").replace("{{local_volume}}", &volume.to_string())
+                .replace("{{version}}", env!("CARGO_PKG_VERSION"));
             return r.send(200, "text/html; charset=utf-8", PAGE_HEADERS, page.as_bytes());
         }
         if let Some((_, kind, data)) = PAGES.iter().find(|p| p.0 == q.path) {
@@ -611,8 +659,22 @@ impl App {
         }
         match q.path.as_str() {
             "/api/live" => self.stream(r),
+            "/api/drive/status"=>r.json(200,&self.drive.status()),
+            "/api/drive/clips"=>self.answer(r,self.drive.library()),
             "/api/grid" => self.grid(r),
-            "/api/health" => r.json(200,&self.health()),
+            "/api/health" => {
+                let mut data=self.health();
+                if !q.get("range").is_empty(){
+                    if let Some(cameras)=data["cameras"].as_array(){
+                        if let Some(id)=cameras.iter().find(|c|c["id"]==q.get("camera"))
+                            .or_else(||cameras.iter().find(|c|c["active"]==true)).or_else(||cameras.first())
+                            .and_then(|c|c["id"].as_str()) {
+                            data["history"]=self.history.lock().unwrap().series(id,q.get("range"),crate::health::now());
+                        }
+                    }
+                }
+                r.json(200,&data)
+            },
             "/api/app" => r.json(200, &self.background()),
             "/api/storage" => r.json(200,&self.storage.describe()),
             "/api/sirens" => r.json(200,&self.siren_library()),
@@ -647,6 +709,7 @@ impl App {
                 let m = self.motion.status.lock().unwrap().clone();
                 let s = self.live.state();
                 let out = json!({"video": s.status, "fps": (s.fps * 10.).round() / 10., "recording": s.recording.is_some(),
+                    "image_flags":self.motion.image.lock().unwrap().report()["flags"],
                     "record_error": s.record_error, "configured": configured, "server": server, "route": if self.cloud.active() { "v380" } else { self.link.route() }, "controls": controls, "camera": camera,
                     "motion": {"on": m.on, "people": m.people, "siren": m.siren, "highlight": m.highlight, "saving": m.saving, "saved": m.saved+extra_saved, "error": m.error, "zoom":m.options.zoom, "labels":m.options.labels, "heat":m.options.heat,"rules":m.options.rules() || m.options.monitor}});
                 drop(s);
@@ -810,17 +873,44 @@ impl App {
         }
         Ok(json!({"name": name}))
     }
+    fn recording_file(&self,name:&str)->Res<Option<PathBuf>>{
+        if crate::replay::Clip::parse(name).is_some(){return self.cloud.video(name).map(Some)}
+        if crate::card::Clip::parse(name).is_some(){return self.card_video(name).map(Some)}
+        Ok(self.storage.find(name))
+    }
+    #[cfg(windows)]
+    fn drive_copy(&self,b:&Value)->Res<Value>{
+        use std::io::Write;
+        let name=b["name"].as_str().ok_or_else(||bad("Select a recording first."))?;
+        let pc=b["pc"]==true;
+        if !(clip_name(name) || (!pc && (crate::card::Clip::parse(name).is_some() || crate::replay::Clip::parse(name).is_some()))){
+            return Err(bad("Invalid recording name."))
+        }
+        let Some(folder)=crate::storage::pick(true)? else{return Ok(json!({"cancelled":true}))};
+        let filename=if pc{
+            let size=self.link.library(name,0,0,|_|Ok(()))?;
+            crate::storage::export_video(Path::new(&folder),name,size,|out|{
+                self.link.library(name,0,size,|data|out.write_all(data))?;Ok(())
+            })?
+        }else{
+            let path=self.recording_file(name)?.ok_or_else(||bad("Recording unavailable."))?;
+            let mut video=fs::File::open(path)?;
+            crate::storage::export_video(Path::new(&folder),name,video.metadata()?.len(),|out|{
+                std::io::copy(&mut video,out)?;Ok(())
+            })?
+        };
+        Ok(json!({"file":filename}))
+    }
     fn clip(&self, q: &Request, r: &mut Reply) -> Io {
+        if !q.get("drive").is_empty(){return self.drive.media(q,r)}
         let name = q.get("name");
         let remote=q.get("pc")=="1";
         let path = if remote && clip_name(name) {PathBuf::new()}
         else if remote {return r.json(400,&json!({"error":"Invalid recording name."}))}
-        else if crate::replay::Clip::parse(name).is_some() {
-            match self.cloud.video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
-        } else if crate::card::Clip::parse(name).is_some() {
-            match self.card_video(name) { Ok(p) => p, Err(e) => return r.json(e.status(), &json!({"error": e.text})) }
-        } else if let Some(path)=self.storage.find(name) { path }
-        else { return r.json(404, &json!({"error": "Recording unavailable."})) };
+        else {match self.recording_file(name){
+            Ok(Some(p))=>p,Ok(None)=>return r.json(404,&json!({"error":"Recording unavailable."})),
+            Err(e)=>return r.json(e.status(),&json!({"error":e.text}))
+        }};
         let mut file = if remote {None} else {Some(fs::File::open(path)?)};
         let size = match &file {
             Some(f)=>f.metadata()?.len(),
@@ -875,7 +965,12 @@ impl App {
         match q.path.as_str() {
             "/api/snapshot" | "/api/thumb" => {
                 if !q.body.starts_with(&[0xFF, 0xD8, 0xFF]) { return r.json(400, &json!({"error": "That picture cannot be used."})) }
-                if q.path == "/api/snapshot" { *self.snapshot.lock().unwrap() = q.body.clone(); return r.json(200, &json!({"ok": true})) }
+                if q.path == "/api/snapshot" {
+                    *self.snapshot.lock().unwrap() = q.body.clone();
+                    let id=self.view(&self.config()).0;
+                    let backup=self.drive.snapshot(&q.body,&id);
+                    return r.json(200,&json!({"ok": true,"backup_error":backup.is_err()}))
+                }
                 let name = q.get("name");
                 let Some(path)=self.storage.find(name).filter(|_|q.body.len()<=200_000) else {return r.json(400,&json!({"error":"That picture cannot be used."}))};
                 let folder = path.parent().unwrap().join("thumbs");
@@ -899,6 +994,28 @@ impl App {
         let done = json!({"ok": true});
         let token = || b["token"].as_str().ok_or_else(|| bad("Unknown position."));
         match path {
+            #[cfg(windows)]
+            "/api/drive/export"=>self.drive_copy(b),
+            p if p.starts_with("/api/drive/")=>self.drive.command(&p[11..],b),
+            "/api/health/display"=>{
+                let id=self.view(&self.config()).0;
+                if b["id"]==id {
+                    let fps=self.live.state().fps;
+                    self.live.measures.lock().unwrap().display(b,fps);
+                }
+                Ok(done)
+            }
+            "/api/health/reference"=>{
+                let c=self.config();
+                let key=if self.server(&c)=="v380"{
+                    self.cloud.viewing().map(|v|format!("v380-{}",v.0))
+                }else{Some(self.view(&c).0)};
+                if key.is_none() || b["id"].as_str()!=key.as_deref() {return Err(bad("Open this camera in Live to set its reference."))}
+                if !self.motion.image.lock().unwrap().save(){
+                    return Err(bad("Could not save reference. Check the view, lighting and storage, then retry."))
+                }
+                Ok(done)
+            }
             "/api/config" => {
                 let port = match &b["onvif_port"] {
                     Value::Null => 8899,
@@ -944,7 +1061,9 @@ impl App {
                 let startup = self.startup.get().ok_or_else(|| bad("This is a setting of the Windows app."))?;
                 let mut c = self.config();
                 let mut new = c.clone();
-                for k in ["keep_running", "start_with_windows", "pip_on_minimize"] {
+                // Changing one of the two leaves the other as it was, also after the time of the single switch.
+                if b["pip_on_minimize"].is_boolean() { new.insert("pip_on_cover".into(), json!(covers(&new))); }
+                for k in ["keep_running", "start_with_windows", "pip_on_minimize", "pip_on_cover"] {
                     let Some(on) = b[k].as_bool() else { continue };
                     if k == "start_with_windows" { startup(on)? }
                     new.insert(k.into(), json!(on));
@@ -1109,8 +1228,9 @@ impl App {
                 let _lock=crate::motion::FILES.lock().unwrap();
                 let flag=self.storage.find(name).ok_or_else(||bad("Recording unavailable."))?.with_extension("keep");
                 let protect=b["protected"].as_bool().ok_or_else(||bad("Select a protection setting."))?;
-                if protect && !flag.exists() {fs::File::create_new(flag).map(|_|())} else if !protect && flag.exists(){fs::remove_file(flag)} else {Ok(())}
+                if protect && !flag.exists() {fs::File::create_new(&flag).map(|_|())} else if !protect && flag.exists(){fs::remove_file(&flag)} else {Ok(())}
                     .map_err(|_|other("Could not update clip protection."))?;
+                if protect{self.drive.protected(name,&flag.with_extension("mp4"))?;}
                 Ok(done)
             }
             "/api/analytics" => {
@@ -1457,8 +1577,20 @@ mod tests {
         app.command("/api/app", &json!({"pip_on_minimize":true})).unwrap();
         assert!(app.pip_on_minimize());
         assert_eq!(app.background()["background"]["pip_on_minimize"], true);
+        assert!(!app.pip_on_cover());
+        app.command("/api/app", &json!({"pip_on_cover":true})).unwrap();
         app.command("/api/app", &json!({"pip_on_minimize":false})).unwrap();
-        assert!(!app.pip_on_minimize());
+        assert!(!app.pip_on_minimize() && app.pip_on_cover());
+        assert_eq!(app.background()["background"]["pip_on_cover"], true);
+        app.command("/api/app", &json!({"pip_on_cover":false})).unwrap();
+        assert!(!app.pip_on_minimize() && !app.pip_on_cover());
+        // Settings from the time of the single switch: it stood for both.
+        app.config().remove("pip_on_cover");
+        app.config().insert("pip_on_minimize".into(), json!(true));
+        assert!(app.pip_on_minimize() && app.pip_on_cover());
+        app.command("/api/app", &json!({"pip_on_minimize":false})).unwrap();
+        assert!(!app.pip_on_minimize() && app.pip_on_cover());
+        app.command("/api/app", &json!({"pip_on_cover":false})).unwrap();
         app.command("/api/app", &json!({"keep_running": false, "start_with_windows": false})).unwrap();
         assert!(!app.keeps_running() && app.background()["background"]["start_with_windows"] == false);
         assert!(app.window_closed() && !app.window_closed());

@@ -65,5 +65,29 @@ async function connect() {
 }
 img.onplaying = img.onloadeddata = () => { hasFrame = true; updateVideo(); };
 window.startStream = connect;
+// Only measure regular, visible live playback. Rewind, tab throttling and the
+// hidden player behind other pages would otherwise look like rendering faults.
+let lastQuality;
+function observeDisplay(){
+  const id=current?.id;
+  if(!id || document.hidden || document.body.dataset.page!=="live" || window.replaying ||
+      !img.currentSrc || img.paused || img.readyState<2 || !hasFrame){lastQuality=null;return}
+  const q=img.getVideoPlaybackQuality?.();
+  const total=q?.totalVideoFrames ?? img.webkitDecodedFrameCount;
+  const dropped=q?.droppedVideoFrames ?? img.webkitDroppedFrameCount;
+  if(!Number.isFinite(total))return;
+  const previous=lastQuality;
+  lastQuality={id,total,dropped,attempt,at:performance.now()};
+  if(!previous || previous.id!==id || previous.attempt!==attempt)return;
+  const seconds=(lastQuality.at-previous.at)/1000;
+  const decoded=total-previous.total, lost=dropped-previous.dropped;
+  if(seconds<1 || seconds>6 || decoded<0 || lost<0 || lost>decoded)return;
+  const buffered=img.buffered;
+  const delay=buffered.length ? Math.max(0,buffered.end(buffered.length-1)-img.currentTime)*1000 : null;
+  api("/api/health/display",{id,fps:(decoded-(lost||0))/seconds,
+    dropped:decoded && Number.isFinite(lost)?100*lost/decoded:null,delay}).catch(()=>{});
+}
+for(const event of ["page","visibilitychange","replay"])document.addEventListener(event,()=>{lastQuality=null});
+setInterval(observeDisplay,2000);
 connect();
 })();

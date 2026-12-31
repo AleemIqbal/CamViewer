@@ -36,6 +36,10 @@ public class MainActivity extends Activity {
     private PermissionRequest asking;
     // App lock: the page and the camera stay off until the phone itself has checked who is there.
     private static final int UNLOCK = 2;
+    private static final int DRIVE_EXPORT = 3;
+    private static final int DRIVE_LOGIN = 4;
+    private String loginNonce;
+    private String clipBase, driveSource;
     private boolean locked, checking, started, ask;
     private View cover;
     private Runnable passed;
@@ -66,6 +70,7 @@ public class MainActivity extends Activity {
             return;
         }
         final String home = address.substring(0, address.indexOf("/?") + 1);
+        clipBase=home+"api/download?name=";
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return !r.getUrl().toString().startsWith(home); }
             @Override public void onPageFinished(WebView v, String url) { loaded = true; go(); updateAutoPip(); }
@@ -175,6 +180,20 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (code == UNLOCK) checked(result == RESULT_OK, "");
+        if (code == DRIVE_LOGIN) {
+            try {
+                finishDrive(result==RESULT_OK && data!=null
+                    ? com.google.android.gms.auth.api.identity.Identity.getAuthorizationClient(this)
+                        .getAuthorizationResultFromIntent(data).getAccessToken() : null);
+            } catch(Exception cancelled){finishDrive(null);}
+        }
+        if (code == DRIVE_EXPORT) {
+            final String source=driveSource;
+            final Uri target=data==null?null:data.getData();
+            if (result!=RESULT_OK || target==null || source==null || !"content".equals(target.getScheme())) {
+                driveDone("cancelled");
+            } else new Thread(()->copyToDocument(source,target),"CamViewer export").start();
+        }
     }
     private void want(Intent i) {
         String a = i.getAction();
@@ -255,7 +274,51 @@ public class MainActivity extends Activity {
             web.evaluateJavascript("window.monitorReply?.("+on+")",null);
         } catch(RuntimeException e) { web.evaluateJavascript("window.monitorReply?.(false)",null); }
     }
+    private void finishDrive(String access){
+        String nonce=loginNonce;loginNonce=null;
+        if(nonce!=null)new Thread(()->Engine.driveLogin(nonce,access==null?"":access),"Drive sign-in").start();
+    }
     private final class Phone {
+        @JavascriptInterface public String driveRegistration(){
+            try {
+                android.content.pm.Signature certificate=getPackageManager()
+                    .getPackageInfo(getPackageName(),PackageManager.GET_SIGNATURES).signatures[0];
+                byte[] digest=java.security.MessageDigest.getInstance("SHA-1").digest(certificate.toByteArray());
+                StringBuilder text=new StringBuilder();
+                for(byte b:digest){if(text.length()>0)text.append(":");text.append(String.format("%02X",b&255));}
+                return getPackageName()+" · SHA-1 "+text;
+            } catch(Exception e){return getPackageName();}
+        }
+        @JavascriptInterface public void connectDrive(String nonce){
+            runOnUiThread(()->{
+                if(locked || !shown || nonce==null || !nonce.matches("[a-f0-9]{64}"))return;
+                loginNonce=nonce;
+                try {
+                    com.google.android.gms.auth.api.identity.Identity.getAuthorizationClient(MainActivity.this)
+                        .authorize(Engine.driveRequest(null)).addOnSuccessListener(result->{
+                            if(!nonce.equals(loginNonce))return;
+                            if(!result.hasResolution()){finishDrive(result.getAccessToken());return;}
+                            try { startIntentSenderForResult(result.getPendingIntent().getIntentSender(),
+                                DRIVE_LOGIN,null,0,0,0); }
+                            catch(Exception e){finishDrive(null);}
+                        }).addOnFailureListener(e->{if(nonce.equals(loginNonce))finishDrive(null);});
+                } catch(RuntimeException e){finishDrive(null);}
+            });
+        }
+        @JavascriptInterface public void saveDrive(String name,boolean pc) {
+            runOnUiThread(()->{
+                if(driveSource!=null)return;
+                if(locked || !shown || name==null || !name.matches("[a-zA-Z0-9_-]{1,200}\\.mp4")) {
+                    driveDone("error");return;
+                }
+                driveSource=clipBase+Uri.encode(name)+(pc?"&pc=1":"");
+                Intent create=new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("video/mp4")
+                    .putExtra(Intent.EXTRA_TITLE,name);
+                try {startActivityForResult(create,DRIVE_EXPORT);}
+                catch(RuntimeException e){driveDone("error");}
+            });
+        }
         @JavascriptInterface public boolean monitoring() {return MonitorService.running();}
         @JavascriptInterface public void monitor(boolean on) {runOnUiThread(()->background(on));}
         @JavascriptInterface public boolean canPip() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE); }
@@ -332,6 +395,34 @@ public class MainActivity extends Activity {
         if (code != MICROPHONE || asking == null) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) asking.grant(asking.getResources()); else asking.deny();
         asking = null;
+    }
+    private void driveDone(String status){
+        runOnUiThread(()->{
+            driveSource=null;
+            if(!isDestroyed())web.evaluateJavascript("window.driveExportDone?.('"+status+"')",null);
+        });
+    }
+    // Android's document picker gives access to just the file selected by the
+    // user. Only the loopback CamViewer server receives the session cookie.
+    private void copyToDocument(String source,Uri target) {
+        HttpURLConnection c=null;
+        try {
+            c=(HttpURLConnection)new URL(source).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("Cookie",CookieManager.getInstance().getCookie(source));
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(90000);
+            if(c.getResponseCode()!=200 || c.getContentLengthLong()<=0)throw new IOException();
+            long expected=c.getContentLengthLong(),written=0;
+            try (InputStream in=c.getInputStream(); OutputStream out=getContentResolver().openOutputStream(target,"w")){
+                if(out==null)throw new IOException();
+                byte[] chunk=new byte[131072];
+                for(int n;(n=in.read(chunk))!=-1;){out.write(chunk,0,n);written+=n;}
+                if(written!=expected)throw new IOException();
+            }
+            driveDone("saved");
+        } catch(Exception e){driveDone("error");}
+        finally{if(c!=null)c.disconnect();}
     }
     /** Copy a snapshot or recording to the phone's Downloads. */
     private void save(String url, String name, String type) {
